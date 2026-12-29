@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="540" viewBox="0 0 920 540" role="img" aria-label="Midollo Blood vs Linux C Real-Hardware Benchmarks">
+  <defs>
+    <style>
+      .bg { fill: #F4F1EA; }
+      .card { fill: #FAF8F3; stroke: #DDD6C8; stroke-width: 1.2; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Georgia, serif; font-size: 22px; font-weight: 700; fill: #181A1F; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13px; fill: #5E5B52; }
+      .lbl { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13.5px; font-weight: 600; fill: #21262D; }
+      .val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; fill: #21262D; }
+      .delta { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-weight: 700; fill: #9B1C1C; }
+      .delta-n { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-weight: 600; fill: #5E5B52; }
+      .grid { stroke: #E5DFD2; stroke-width: 1; stroke-dasharray: 3 3; }
+      .bar-c { fill: #B8B1A3; }
+      .bar-b { fill: #9B1C1C; }
+      .foot { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 11px; fill: #736E63; }
+    </style>
+  </defs>
+  <rect width="920" height="540" rx="14" class="bg"/>
+  <rect x="20" y="20" width="880" height="500" rx="10" class="card"/>
+
+  <text x="44" y="58" class="title">Midollo: Freestanding Blood vs Linux C Inside vmlinux</text>
+  <text x="44" y="79" class="sub">Real-hardware in-kernel ktime_get_ns() &amp; live Wi-Fi benchmarks · MediaTek Helio G85 (AArch64) · Linux 4.19.325 · traps = 0</text>
+
+  <!-- Legend -->
+  <rect x="650" y="46" width="14" height="14" rx="3" class="bar-b"/>
+  <text x="670" y="57" class="val">Blood v0.0.26 (in vmlinux)</text>
+  <rect x="650" y="67" width="14" height="14" rx="3" class="bar-c"/>
+  <text x="670" y="78" class="val">Linux 4.19 C baseline</text>
+
+  <!-- Baseline 1.0x reference line at x=405 (scale: 0x=245, 1.0x=405, 2.0x=565, 3.2x=757) -->
+  <line x1="245" y1="102" x2="245" y2="466" stroke="#C9C1B2" stroke-width="1.2"/>
+  <line x1="405" y1="102" x2="405" y2="466" class="grid"/>
+  <line x1="565" y1="102" x2="565" y2="466" class="grid"/>
+  <line x1="725" y1="102" x2="725" y2="466" class="grid"/>
+  <text x="405" y="483" text-anchor="middle" class="foot">1.0× (C baseline)</text>
+  <text x="565" y="483" text-anchor="middle" class="foot">2.0×</text>
+  <text x="725" y="483" text-anchor="middle" class="foot">3.0×</text>
+
+  <!-- Rows -->
+  <!-- 1: LZ4 Decompress 3.20x -->
+  <text x="233" y="128" text-anchor="end" class="lbl">LZ4 Decompress (4 KiB)</text>
+  <rect x="245" y="110" width="512" height="14" rx="3" class="bar-b"/>
+  <rect x="245" y="127" width="160" height="11" rx="3" class="bar-c"/>
+  <text x="765" y="121" class="delta">3.20×  10,146 MB/s</text>
+  <text x="413" y="137" class="foot">3,173 MB/s</text>
+
+  <!-- 2: CRC32C 1.54x -->
+  <text x="233" y="176" text-anchor="end" class="lbl">CRC32C (4 MiB)</text>
+  <rect x="245" y="158" width="247" height="14" rx="3" class="bar-b"/>
+  <rect x="245" y="175" width="160" height="11" rx="3" class="bar-c"/>
+  <text x="500" y="169" class="delta">+54.3%  1,339 MB/s</text>
+  <text x="413" y="185" class="foot">867 MB/s</text>
+
+  <!-- 3: CRC32-LE 1.51x -->
+  <text x="233" y="224" text-anchor="end" class="lbl">CRC32-LE (4 MiB)</text>
+  <rect x="245" y="206" width="242" height="14" rx="3" class="bar-b"/>
+  <rect x="245" y="223" width="160" height="11" rx="3" class="bar-c"/>
+  <text x="495" y="217" class="delta">+51.1%  1,329 MB/s</text>
+  <text x="413" y="233" class="foot">880 MB/s</text>
+
+  <!-- 4: TCP Loopback 1-stream 1.18x -->
+  <text x="233" y="272" text-anchor="end" class="lbl">TCP BloodCC (1-stream)</text>
+  <rect x="245" y="254" width="189" height="14" rx="3" class="bar-b"/>
+  <rect x="245" y="271" width="160" height="11" rx="3" class="bar-c"/>
+  <text x="442" y="265" class="delta">+17.9%  4.94 Gbps</text>
+  <text x="413" y="281" class="foot">4.19 Gbps (Reno)</text>
+
+  <!-- 5: SHA-256 1.17x -->
+  <text x="233" y="320" text-anchor="end" class="lbl">SHA-256 (16 MiB)</text>
+  <rect x="245" y="302" width="188" height="14" rx="3" class="bar-b"/>
+  <rect x="245" y="319" width="160" height="11" rx="3" class="bar-c"/>
+  <text x="441" y="313" class="delta">+17.2%  114.0 MB/s</text>
+  <text x="413" y="329" class="foot">97.3 MB/s</text>
+
+  <!-- 6: ChaCha20 1.02x -->
+  <text x="233" y="368" text-anchor="end" class="lbl">ChaCha20 (4 MiB)</text>
+  <rect x="245" y="350" width="164" height="14" rx="3" class="bar-b"/>
+  <rect x="245" y="367" width="160" height="11" rx="3" class="bar-c"/>
+  <text x="417" y="361" class="delta">+2.3%  232.1 MB/s</text>
+  <text x="413" y="377" class="foot">226.9 MB/s</text>
+
+  <!-- 7: XXHash64 1.015x -->
+  <text x="233" y="416" text-anchor="end" class="lbl">XXHash64 (4 MiB)</text>
+  <rect x="245" y="398" width="162" height="14" rx="3" class="bar-b"/>
+  <rect x="245" y="415" width="160" height="11" rx="3" class="bar-c"/>
+  <text x="415" y="409" class="delta">+1.5%  2,508 MB/s</text>
+  <text x="413" y="425" class="foot">2,471 MB/s</text>
+
+  <!-- 8: LZ4 Compress 0.90x -->
+  <text x="233" y="456" text-anchor="end" class="lbl">LZ4 Compress (4 KiB)</text>
+  <rect x="245" y="440" width="143" height="14" rx="3" class="bar-b"/>
+  <rect x="245" y="456" width="160" height="11" rx="3" class="bar-c"/>
+  <text x="413" y="452" class="delta-n">90%  1,649 MB/s (safe) vs 1,842 MB/s (unsafe C)</text>
+
+  <text x="44" y="505" class="foot">Zero heap allocations · Zero TLS · Zero x18 (SCS-safe) · Zero FP/NEON · Bit-exact verified against Linux C &amp; NIST/RFC vectors · github.com/tedin7/midollo</text>
+</svg>

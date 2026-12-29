@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="440" viewBox="0 0 920 440" role="img" aria-label="Midollo 4 From-Scratch Kernel Revolutions">
+  <defs>
+    <style>
+      .bg { fill: #F4F1EA; }
+      .card { fill: #FAF8F3; stroke: #DDD6C8; stroke-width: 1.2; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Georgia, serif; font-size: 22px; font-weight: 700; fill: #181A1F; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13px; fill: #5E5B52; }
+      .ctitle { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Georgia, serif; font-size: 16px; font-weight: 700; fill: #181A1F; }
+      .big { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 28px; font-weight: 700; fill: #9B1C1C; }
+      .unit { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; font-weight: 600; fill: #21262D; }
+      .desc { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 12px; fill: #4E4B43; }
+      .tag { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; fill: #FAF8F3; font-weight: 600; }
+      .foot { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 11px; fill: #736E63; }
+    </style>
+  </defs>
+  <rect width="920" height="440" rx="14" class="bg"/>
+  <text x="36" y="48" class="title">Four From-Scratch Kernel Extensions in Blood</text>
+  <text x="36" y="69" class="sub">Live in-kernel ktime_get_ns() measurements on Helio G85 (Linux 4.19.325) · 69.1 KB total .text · traps = 0</text>
+
+  <!-- Card 1: Sentinel DPI -->
+  <rect x="36" y="92" width="414" height="148" rx="10" class="card"/>
+  <rect x="54" y="108" width="98" height="20" rx="4" fill="#21262D"/>
+  <text x="103" y="122" text-anchor="middle" class="tag">ZERO-VPN DPI</text>
+  <text x="162" y="124" class="ctitle">Blood "Sentinel"</text>
+  <text x="54" y="168" class="big">102.8 ns</text>
+  <text x="200" y="168" class="unit">/ packet  (~9.7 Mpps)</text>
+  <text x="54" y="194" class="desc">Full-MTU 1500 B DNS + TLS 1.3 SNI + QUIC in Netfilter.</text>
+  <text x="54" y="213" class="desc">Live Wi-Fi: blocked tracker TLS/DNS at 0 VPN · 100k fuzz = 0 traps.</text>
+
+  <!-- Card 2: SmartZRAM -->
+  <rect x="470" y="92" width="414" height="148" rx="10" class="card"/>
+  <rect x="488" y="108" width="110" height="20" rx="4" fill="#9B1C1C"/>
+  <text x="543" y="122" text-anchor="middle" class="tag">26.6× VS C LZ4</text>
+  <text x="608" y="124" class="ctitle">Blood "SmartZRAM"</text>
+  <text x="488" y="168" class="big">128 ns</text>
+  <text x="602" y="168" class="unit">/ page  (vs 3,407 ns C LZ4)</text>
+  <text x="488" y="194" class="desc">O(1) 256-bit entropy pre-filter in front of lz4_blood in zram_drv.c.</text>
+  <text x="488" y="213" class="desc">0.000% false-rejects (5,000 ELF/text pages) · 16,500+ live pages.</text>
+
+  <!-- Card 3: NeuroGovernor -->
+  <rect x="36" y="258" width="414" height="148" rx="10" class="card"/>
+  <rect x="54" y="274" width="116" height="20" rx="4" fill="#21262D"/>
+  <text x="112" y="288" text-anchor="middle" class="tag">4-STATE DVFS</text>
+  <text x="180" y="290" class="ctitle">Blood "NeuroGovernor"</text>
+  <text x="54" y="334" class="big">42.0 ns</text>
+  <text x="180" y="334" class="unit">/ tick  (1.72M live calls)</text>
+  <text x="54" y="360" class="desc">Fuses Touch + Display + Util + Thermal dT/dt + ZRAM pressure.</text>
+  <text x="54" y="379" class="desc">0.75 s Screen-ON (+73% vs stock) · 0.92 s ScreenOffEco · 27.8°C idle.</text>
+
+  <!-- Card 4: kBlood-BPF -->
+  <rect x="470" y="258" width="414" height="148" rx="10" class="card"/>
+  <rect x="488" y="274" width="124" height="20" rx="4" fill="#21262D"/>
+  <text x="550" y="288" text-anchor="middle" class="tag">COMPILE-VERIFIED</text>
+  <text x="622" y="290" class="ctitle">Blood "kBlood-BPF"</text>
+  <text x="488" y="334" class="big">18.5 ns</text>
+  <text x="615" y="334" class="unit">/ event  (~54M events/s)</text>
+  <text x="488" y="360" class="desc">Compile-time verifier + JSON cert (stack ≤ 1024 B, 0 TLS, 0 heap).</text>
+  <text x="488" y="379" class="desc">Live probe: 381k pkts profiled · 99.84% &lt; 1 µs · p99 = 1,024 ns.</text>
+
+  <text x="36" y="425" class="foot">github.com/tedin7/midollo · MIT (Blood &amp; SDK) / GPL-2.0-only (Linux glue) · Verified with anomalyco/blood#11885 compiler fix</text>
+</svg>

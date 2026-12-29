@@ -44,6 +44,13 @@ Every Blood package in `packages/` declares:
 
 ## Real-Hardware Benchmarks (Blood vs Linux C inside `vmlinux`)
 
+<p align="center">
+  <img src="docs/charts/blood_vs_c_throughput.svg" alt="Midollo Blood vs Linux C Throughput Benchmarks" width="100%"/>
+</p>
+<p align="center">
+  <img src="docs/charts/revolutions_latency.svg" alt="Midollo Four From-Scratch Kernel Extensions Latency" width="100%"/>
+</p>
+
 Measured live via in-kernel `ktime_get_ns()` and `iperf3` on a **MediaTek Helio G85 (AArch64 Cortex-A75/A55, Linux 4.19.325, Clang/LLVM 21, Blood v0.0.26 + `#11885` fix)**:
 
 ### Core Subsystems (Blood vs Linux C on identical hardware)
