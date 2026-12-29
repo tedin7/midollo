@@ -1,0 +1,6 @@
+Package {
+    name: "tcp_blood"
+    ffi: Ffi {
+        symbols: ["blood_tcp_*"]
+    }
+}

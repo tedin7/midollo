@@ -1,0 +1,213 @@
+// Unit & property tests for `latency_probe` (kBlood-BPF Reference Plugin #1).
+// Enforces zero heap allocations via `@budget(max_heap_allocs: 0)` wrappers.
+
+@budget(max_heap_allocs: 0)
+fn check_init_zeros_all() {
+    let st = LatencyProbeState {
+        b0: 1, b1: 2, b2: 3, b3: 4, b4: 5, b5: 6, b6: 7, b7: 8,
+        b8: 9, b9: 10, b10: 11, b11: 12, b12: 13, b13: 14, b14: 15, b15: 16,
+        total_events: 99,
+        sum_ns: 123456,
+        min_ns: 10,
+        max_ns: 99999,
+        p99_est_ns: 8888,
+        anomalies: 7,
+        ema_ns: 4444,
+    }
+    latency_init(mut st)
+    for i in 0..16 {
+        assert get_bucket(st, i) == 0
+    }
+    assert st.total_events == 0
+    assert st.sum_ns == 0
+    assert st.min_ns == 0
+    assert st.max_ns == 0
+    assert st.p99_est_ns == 0
+    assert st.anomalies == 0
+    assert st.ema_ns == 0
+    assert latency_p99(st) == 0
+}
+
+test "init clears all 16 buckets and all stat counters" {
+    check_init_zeros_all()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_bucket_boundaries() {
+    assert latency_bucket_index(0) == 0
+    assert latency_bucket_index(1) == 0
+    assert latency_bucket_index(1_023) == 0
+
+    assert latency_bucket_index(1_024) == 1
+    assert latency_bucket_index(2_047) == 1
+
+    assert latency_bucket_index(2_048) == 2
+    assert latency_bucket_index(4_095) == 2
+
+    // Verify every bucket boundary 1..14 cleanly.
+    for idx in 1..15 {
+        let lo = 1 << (idx + BUCKET_BASE_SHIFT - 1)
+        let hi = (1 << (idx + BUCKET_BASE_SHIFT)) - 1
+        assert latency_bucket_index(lo) == idx
+        assert latency_bucket_index(hi) == idx
+    }
+
+    // Overflow bucket 15: >= 16_777_216 ns up to u64::MAX.
+    assert latency_bucket_index(16_777_216) == 15
+    assert latency_bucket_index(1_000_000_000) == 15
+    assert latency_bucket_index(U64_MAX) == 15
+}
+
+test "log2 bucket index matches exact power-of-2 boundaries" {
+    check_bucket_boundaries()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_p99_histogram_accuracy() {
+    let st = new_state()
+    latency_init(mut st)
+
+    // 98 fast samples in bucket 1 ([1024, 2048) ns)
+    for i in 0..98 {
+        let flag = latency_record(mut st, 1_500)
+        assert flag == 0
+    }
+    // 1 medium sample in bucket 4 ([8192, 16384) ns)
+    let f_mid = latency_record(mut st, 12_000)
+    assert f_mid == 0
+
+    // 1 tail spike in bucket 10 ([524288, 1048576) ns)
+    let f_spike = latency_record(mut st, 600_000)
+    assert f_spike == 1
+
+    assert st.total_events == 100
+    assert st.b1 == 98
+    assert st.b4 == 1
+    assert st.b10 == 1
+    assert st.anomalies == 1
+    assert st.min_ns == 1_500
+    assert st.max_ns == 600_000
+
+    // 99th sample out of 100 lands in bucket 4 -> upper bound 16_384 ns!
+    let p99 = latency_p99(st)
+    assert p99 == 16_384
+    assert st.p99_est_ns == 16_384
+
+    // Adding one more spike makes 2/101 spikes -> rank ceil(101*0.99)=100 -> bucket 10 (1_048_576 ns)!
+    let f_spike2 = latency_record(mut st, 700_000)
+    assert f_spike2 == 1
+    assert latency_p99(st) == 1_048_576
+    assert st.p99_est_ns == 1_048_576
+}
+
+test "p99 walks buckets accurately and reflects tail shifts" {
+    check_p99_histogram_accuracy()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_anomaly_floor_and_ema_adaptation() {
+    let st = new_state()
+    latency_init(mut st)
+
+    // Steady low latency (~500 ns): EMA stays ~500 ns, threshold = max(2000, 100_000) = 100_000 ns.
+    for i in 0..32 {
+        assert latency_record(mut st, 500) == 0
+    }
+    assert st.ema_ns == 500
+
+    // 50 us is 100x EMA, but below ANOMALY_FLOOR_NS (100 us) -> NOT an anomaly.
+    assert latency_record(mut st, 50_000) == 0
+    // 100_000 ns exactly is NOT > threshold -> NOT an anomaly.
+    assert latency_record(mut st, ANOMALY_FLOOR_NS) == 0
+    // 150_000 ns exceeds max(ema*4, 100_000) -> anomaly!
+    assert latency_record(mut st, 150_000) == 1
+    assert st.anomalies == 1
+
+    // Now adapt EMA upward to ~200_000 ns (threshold becomes ~800_000 ns > ANOMALY_FLOOR_NS).
+    let st2 = new_state()
+    latency_init(mut st2)
+    for i in 0..40 {
+        let _ = latency_record(mut st2, 200_000)
+    }
+    assert st2.ema_ns >= 195_000 && st2.ema_ns <= 205_000
+
+    // 700_000 ns is < 4 * 200_000 (800_000 ns) -> normal!
+    assert latency_record(mut st2, 700_000) == 0
+    // 1_500_000 ns is > 4 * ema -> tail spike!
+    assert latency_record(mut st2, 1_500_000) == 1
+}
+
+test "anomaly detection respects both ANOMALY_FLOOR_NS and 4x EMA" {
+    check_anomaly_floor_and_ema_adaptation()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_overflow_and_extremes() {
+    let st = new_state()
+    latency_init(mut st)
+
+    // Extreme values must never trap or overflow.
+    let f1 = latency_record(mut st, U64_MAX)
+    assert f1 == 1
+    assert st.b15 == 1
+    assert st.max_ns == U64_MAX
+    assert st.min_ns == U64_MAX
+    assert latency_p99(st) == U64_MAX
+
+    // Second extreme value saturates sum_ns cleanly instead of trapping.
+    let f2 = latency_record(mut st, U64_MAX)
+    assert f2 == 0 // U64_MAX is NOT > U64_MAX (saturated ema*4)
+    assert st.sum_ns == U64_MAX
+    assert st.total_events == 2
+    assert st.b15 == 2
+
+    // Zero latency sample updates min_ns to 0 cleanly.
+    let f3 = latency_record(mut st, 0)
+    assert f3 == 0
+    assert st.min_ns == 0
+    assert st.b0 == 1
+    assert st.total_events == 3
+}
+
+test "extreme u64 values saturate without overflow traps" {
+    check_overflow_and_extremes()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_histogram_conservation_property() {
+    let st = new_state()
+    latency_init(mut st)
+
+    // Deterministic xorshift64 stream covering 0 ns .. 64 ms.
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15
+    let n: u64 = 512
+    for i in 0..n {
+        rng = rng ^ (rng << 13)
+        rng = rng ^ (rng >> 7)
+        rng = rng ^ (rng << 17)
+        let shift = rng & 25
+        let sample = (rng >> 32) & ((1 << shift) - 1)
+        let _ = latency_record(mut st, sample)
+    }
+
+    // Invariant 1: Sum of all 16 buckets equals total_events.
+    let bucket_sum: u64 = 0
+    for idx in 0..16 {
+        bucket_sum = bucket_sum + get_bucket(st, idx)
+    }
+    assert bucket_sum == st.total_events
+    assert st.total_events == n
+
+    // Invariant 2: min_ns <= p99 <= max_bound and p99 >= min_ns.
+    let p99 = latency_p99(st)
+    assert st.min_ns <= st.max_ns
+    assert p99 >= st.min_ns
+    assert st.p99_est_ns == p99 // n = 512 is a multiple of 64 -> cached p99 is exact
+
+    // Invariant 3: anomalies <= total_events.
+    assert st.anomalies <= st.total_events
+}
+
+test "property: bucket sum equals total_events and bounds hold across 512 pseudo-random samples" {
+    check_histogram_conservation_property()
+}

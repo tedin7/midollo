@@ -1,0 +1,429 @@
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+priv fn fresh_state() -> NeuroGovState {
+    let st = NeuroGovState {
+        mode: 0
+        prev_freq: 0
+        last_temp_mc: 0
+        temp_vel_mc: 0
+        ewma_util: 0
+        last_touch_ms: 0
+        last_temp_ms: 0
+        ticks: 0
+        touch_boosts: 0
+        eco_ticks: 0
+        thermal_glides: 0
+        frame_locks: 0
+    }
+    neuro_init_core(mut st)
+    st
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_init(mut st: NeuroGovState) {
+    neuro_init_core(mut st)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_touch(mut st: NeuroGovState, now_ms: u64) {
+    neuro_on_touch_core(mut st, now_ms)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_temp(mut st: NeuroGovState, temp_mc: i32, now_ms: u64) {
+    neuro_update_temp_core(mut st, temp_mc, now_ms)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_next(
+    mut st: NeuroGovState,
+    util: u64,
+    max_cap: u64,
+    max_freq: u32,
+    min_freq: u32,
+    cur_freq: u32,
+    screen_off: u32,
+    now_ms: u64,
+    zram_pressure_pct: u32,
+) -> u32 {
+    neuro_next_freq_core(
+        mut st,
+        util,
+        max_cap,
+        max_freq,
+        min_freq,
+        cur_freq,
+        screen_off,
+        now_ms,
+        zram_pressure_pct,
+    )
+}
+
+test "init sets clean baseline state with zero heap allocs" {
+    let st = NeuroGovState {
+        mode: 99
+        prev_freq: 1234567
+        last_temp_mc: 99999
+        temp_vel_mc: 8888
+        ewma_util: 777
+        last_touch_ms: 666
+        last_temp_ms: 555
+        ticks: 444
+        touch_boosts: 333
+        eco_ticks: 222
+        thermal_glides: 111
+        frame_locks: 10
+    }
+    zero_alloc_init(mut st)
+    assert st.mode == MODE_FRAME_LOCK
+    assert st.prev_freq == 0
+    assert st.last_temp_mc == TEMP_DEFAULT_MC
+    assert st.temp_vel_mc == 0
+    assert st.ewma_util == 0
+    assert st.last_touch_ms == 0
+    assert st.last_temp_ms == TEMP_UNINIT_TS
+    assert st.ticks == 0
+    assert st.touch_boosts == 0
+    assert st.eco_ticks == 0
+    assert st.thermal_glides == 0
+    assert st.frame_locks == 0
+}
+
+test "screen off eco caps at 65% max_freq (or min_freq if higher) and increments eco_ticks" {
+    let st = fresh_state()
+    let max_f: u32 = 2_450_000
+    let min_f: u32 = 850_000
+    let eco_cap: u32 = ((max_f.to_u64() * 65) / 100).to_u32() // 1_592_500
+
+    // Even at 100% util + 100% ZRAM pressure + recent touch, screen_off enforces ScreenOffEco <= 65%
+    zero_alloc_touch(mut st, 1000)
+    let f1 = zero_alloc_next(mut st, 1024, 1024, max_f, min_f, max_f, 1, 1010, 100)
+    assert st.mode == MODE_SCREEN_OFF_ECO
+    assert st.eco_ticks == 1
+    assert f1 <= eco_cap
+    assert f1 >= min_f
+
+    // Repeated screen-off ticks keep incrementing eco_ticks and stay <= 65%
+    let f2 = zero_alloc_next(mut st, 1024, 1024, max_f, min_f, f1, 1, 1050, 90)
+    assert st.mode == MODE_SCREEN_OFF_ECO
+    assert st.eco_ticks == 2
+    assert f2 <= eco_cap
+
+    // When min_freq > 65% of max_freq, cap safely honors min_freq (never below min_freq)
+    let st_hi_min = fresh_state()
+    let f_hi = zero_alloc_next(mut st_hi_min, 1024, 1024, 2_000_000, 1_600_000, 1_800_000, 1, 2000, 0)
+    assert st_hi_min.mode == MODE_SCREEN_OFF_ECO
+    assert st_hi_min.eco_ticks == 1
+    assert f_hi == 1_600_000
+}
+
+test "touch event pre-boosts at util=50 before UI wakes and expires cleanly after 140ms" {
+    let st = fresh_state()
+    let big_max: u32 = 2_450_000
+    let big_min: u32 = 850_000
+    let big_floor: u32 = ((big_max.to_u64() * 78) / 100).to_u32() // 1_911_000
+
+    // Start in ScreenOffEco
+    let f_eco = zero_alloc_next(mut st, 50, 1024, big_max, big_min, big_min, 1, 5000, 0)
+    assert st.mode == MODE_SCREEN_OFF_ECO
+    assert f_eco == big_min
+
+    // Touch arrives -> immediately leaves ScreenOffEco into TouchAnticipate
+    zero_alloc_touch(mut st, 5100)
+    assert st.mode == MODE_TOUCH_ANTICIPATE
+    assert st.touch_boosts == 1
+
+    // 10 ms later, UI thread hasn't woken yet (util == 50) -> still pre-boosted >= 78% Big!
+    let f_touch1 = zero_alloc_next(mut st, 50, 1024, big_max, big_min, f_eco, 0, 5110, 0)
+    assert st.mode == MODE_TOUCH_ANTICIPATE
+    assert f_touch1 >= big_floor
+
+    // Exactly at 140 ms boundary -> still active
+    let f_edge = zero_alloc_next(mut st, 50, 1024, big_max, big_min, f_touch1, 0, 5240, 0)
+    assert st.mode == MODE_TOUCH_ANTICIPATE
+    assert f_edge >= big_floor
+
+    // At 141 ms -> expires cleanly into FrameLock
+    let f_after = zero_alloc_next(mut st, 50, 1024, big_max, big_min, f_edge, 0, 5241, 0)
+    assert st.mode == MODE_FRAME_LOCK
+    assert st.frame_locks == 1
+    assert f_after < f_edge
+
+    // Little cluster (max_cap=640, max_freq=2_000_000) gets >= 82% floor
+    let st_lit = fresh_state()
+    let lit_max: u32 = 2_000_000
+    let lit_min: u32 = 500_000
+    let lit_floor: u32 = ((lit_max.to_u64() * 82) / 100).to_u32() // 1_640_000
+    zero_alloc_touch(mut st_lit, 9000)
+    let f_lit = zero_alloc_next(mut st_lit, 50, 640, lit_max, lit_min, lit_min, 0, 9020, 0)
+    assert st_lit.mode == MODE_TOUCH_ANTICIPATE
+    assert f_lit >= lit_floor
+}
+
+test "frame lock combines EWMA utilization, ZRAM pressure boost, and smooth hysteresis" {
+    let st_low_zram = fresh_state()
+    let st_hi_zram = fresh_state()
+
+    // Same moderate util (400/1024), high ZRAM pressure (90%) boosts frequency
+    let f_low = zero_alloc_next(mut st_low_zram, 400, 1024, 2_450_000, 850_000, 1_000_000, 0, 1000, 10)
+    let f_hi = zero_alloc_next(mut st_hi_zram, 400, 1024, 2_450_000, 850_000, 1_000_000, 0, 1000, 90)
+    assert st_low_zram.mode == MODE_FRAME_LOCK
+    assert st_hi_zram.mode == MODE_FRAME_LOCK
+    assert f_hi > f_low
+
+    // Mid-frame smooth hysteresis: sudden idle tick after high util must not collapse immediately
+    let st = fresh_state()
+    let f_peak = zero_alloc_next(mut st, 800, 1024, 2_450_000, 850_000, 1_000_000, 0, 2000, 0)
+    assert f_peak == 2_450_000
+    let f_dip = zero_alloc_next(mut st, 0, 1024, 2_450_000, 850_000, f_peak, 0, 2016, 0)
+    assert f_dip > 1_800_000
+    assert f_dip < f_peak
+}
+
+test "thermal glide activates on >=58C OR fast dT/dt > +1500mC/s above 52C and cools back to FrameLock" {
+    let st = fresh_state()
+    let max_f: u32 = 2_450_000
+    let min_f: u32 = 850_000
+
+    // Warm baseline at 50 C -> stays in FrameLock
+    zero_alloc_temp(mut st, 50_000, 1000)
+    let f0 = zero_alloc_next(mut st, 900, 1024, max_f, min_f, max_f, 0, 1000, 0)
+    assert st.mode == MODE_FRAME_LOCK
+    assert f0 == max_f
+
+    // Fast positive dT/dt: 50 C -> 53 C in 1000 ms (+3000 mC/s > +1500 mC/s, temp=53 C >= 52 C)
+    zero_alloc_temp(mut st, 53_000, 2000)
+    assert st.temp_vel_mc == 3_000
+    let f_pred = zero_alloc_next(mut st, 900, 1024, max_f, min_f, f0, 0, 2000, 0)
+    assert st.mode == MODE_THERMAL_GLIDE
+    assert st.thermal_glides == 1
+    assert f_pred < max_f
+    assert f_pred >= min_f
+
+    // Continued ramp from 58 C -> 78 C: smooth monotonic glide down without wild oscillation!
+    let prev: u32 = f_pred
+    let t_ms: u64 = 3000
+    for step in 0..10 {
+        let temp: i32 = 58_000 + (step.to_i32() * 2_000)
+        zero_alloc_temp(mut st, temp, t_ms)
+        let cur = zero_alloc_next(mut st, 950, 1024, max_f, min_f, prev, 0, t_ms, 0)
+        assert st.mode == MODE_THERMAL_GLIDE
+        assert cur <= prev
+        assert cur >= min_f
+        // Bounded step (no cliff-drop ping-pong): at most 1/16 drop per tick below 85 C
+        let max_drop: u32 = (prev >> 4) + 1
+        assert prev - cur <= max_drop
+        prev = cur
+        t_ms = t_ms + 500
+    }
+    assert prev < 1_900_000
+
+    // Cool down smoothly to 52 C with negative velocity -> exits ThermalGlide back to FrameLock
+    zero_alloc_temp(mut st, 60_000, t_ms)
+    t_ms = t_ms + 1000
+    zero_alloc_temp(mut st, 52_000, t_ms)
+    assert st.temp_vel_mc <= THERMAL_EXIT_VEL_MC_S
+    let f_cool = zero_alloc_next(mut st, 500, 1024, max_f, min_f, prev, 0, t_ms, 0)
+    assert st.mode == MODE_FRAME_LOCK
+    assert f_cool >= min_f
+    assert f_cool <= max_f
+}
+
+test "adversarial edge cases: zero/max bounds, negative temps, wraparound now_ms, dt=0" {
+    let st = fresh_state()
+
+    // Negative / extreme temperatures clamp cleanly with zero overflow
+    zero_alloc_temp(mut st, std.i32.MIN, 0)
+    assert st.last_temp_mc == TEMP_CLAMP_MIN_MC
+    zero_alloc_temp(mut st, std.i32.MAX, 1)
+    assert st.last_temp_mc == TEMP_CLAMP_MAX_MC
+    assert st.temp_vel_mc == VEL_CLAMP_MAX_MC_S
+    // Duplicate timestamp dt == 0 must not trap
+    zero_alloc_temp(mut st, 60_000, 1)
+    assert st.last_temp_mc == 60_000
+    // Backward timestamp must reset velocity cleanly
+    zero_alloc_temp(mut st, 40_000, 0)
+    assert st.temp_vel_mc == 0
+
+    // Wraparound now_ms across u64::MAX during touch window
+    let st_w = fresh_state()
+    let t_near_max: u64 = std.u64.MAX - 20
+    zero_alloc_touch(mut st_w, t_near_max)
+    let f_wrap_in = zero_alloc_next(mut st_w, 0, 1024, 2_000_000, 500_000, 500_000, 0, 30, 0)
+    assert st_w.mode == MODE_TOUCH_ANTICIPATE
+    assert f_wrap_in >= 1_560_000
+    let f_wrap_out = zero_alloc_next(mut st_w, 0, 1024, 2_000_000, 500_000, f_wrap_in, 0, 200, 0)
+    assert st_w.mode == MODE_FRAME_LOCK
+    assert f_wrap_out >= 500_000 && f_wrap_out <= 2_000_000
+
+    // Zero bounds, u32::MAX bounds, inverted min_freq > max_freq, max_cap == 0
+    assert zero_alloc_next(mut st_w, 500, 1024, 0, 0, 0, 0, 500, 50) == 0
+    let f_inv = zero_alloc_next(mut st_w, 500, 1024, 1_000_000, 2_000_000, 1_500_000, 0, 510, 80)
+    assert f_inv == 1_000_000
+    let f_max = zero_alloc_next(mut st_w, std.u64.MAX, std.u64.MAX, std.u32.MAX, 1000, 5000, 0, 520, std.u32.MAX)
+    assert f_max >= 1000 && f_max <= std.u32.MAX
+    let f_zcap = zero_alloc_next(mut st_w, std.u64.MAX, 0, 2_000_000, 500_000, 0, 0, 530, 100)
+    assert f_zcap >= 500_000 && f_zcap <= 2_000_000
+}
+
+test "property: strict [min_freq, max_freq] bounds and zero allocs under adversarial fuzz" (seed: u64, mut t: std.Tape) {
+    let st = fresh_state()
+
+    let max_cap_kind = t.pick(5)
+    let max_cap: u64 = match max_cap_kind {
+        0 => 0
+        1 => 1
+        2 => 640
+        3 => 1024
+        _ => std.u64.MAX - t.pick(1000)
+    }
+
+    let freq_kind = t.pick(4)
+    let min_freq: u32 = match freq_kind {
+        0 => 0
+        1 => (t.pick(3_000_000)).to_u32()
+        2 => std.u32.MAX - (t.pick(1000)).to_u32()
+        _ => 500_000 + (t.pick(2_000_000)).to_u32()
+    }
+    let max_freq: u32 = match freq_kind {
+        0 => 0
+        1 => (t.pick(3_000_000)).to_u32()
+        2 => std.u32.MAX - (t.pick(1000)).to_u32()
+        _ => min_freq + (t.pick(1_500_000)).to_u32()
+    }
+    let lo: u32 = if min_freq <= max_freq { min_freq } else { max_freq }
+    let hi: u32 = max_freq
+
+    let now_ms: u64 = match t.pick(3) {
+        0 => 0
+        1 => std.u64.MAX - t.pick(200)
+        _ => t.pick(1_000_000)
+    }
+
+    for _ in 0..20 {
+        let dt: u64 = match t.pick(4) {
+            0 => 0
+            1 => t.pick(200)
+            2 => t.pick(20_000)
+            _ => std.u64.MAX - t.pick(50)
+        }
+        now_ms = wrap_add_u64(now_ms, dt)
+
+        if t.pick(4) == 0 {
+            zero_alloc_touch(mut st, now_ms)
+        }
+        if t.pick(3) == 0 {
+            let temp_mc: i32 = match t.pick(5) {
+                0 => std.i32.MIN
+                1 => -20_000
+                2 => 40_000 + (t.pick(55_000)).to_i32()
+                3 => 90_000 + (t.pick(30_000)).to_i32()
+                _ => std.i32.MAX
+            }
+            zero_alloc_temp(mut st, temp_mc, now_ms)
+        }
+
+        let util: u64 = match t.pick(4) {
+            0 => 0
+            1 => t.pick(1200)
+            2 => max_cap
+            _ => std.u64.MAX - t.pick(100)
+        }
+        let cur_freq: u32 = (t.pick(4_000_000)).to_u32()
+        let screen_off: u32 = (t.pick(3)).to_u32()
+        let zram_pct: u32 = match t.pick(4) {
+            0 => 0
+            1 => (t.pick(101)).to_u32()
+            2 => 200
+            _ => std.u32.MAX
+        }
+
+        let prev_eco: u64 = st.eco_ticks
+        let f = zero_alloc_next(mut st, util, max_cap, max_freq, min_freq, cur_freq, screen_off, now_ms, zram_pct)
+        assert f >= lo
+        assert f <= hi
+        if screen_off != 0 {
+            assert st.mode == MODE_SCREEN_OFF_ECO
+            assert st.eco_ticks == prev_eco + 1
+            let eco_raw: u32 = ((hi.to_u64() * 65) / 100).to_u32()
+            let eco_cap: u32 = if eco_raw < lo { lo } else { eco_raw }
+            assert f <= eco_cap
+        }
+    }
+}
+
+test "property: touch pre-boost and thermal glide transitions hold across random profiles" (seed: u64, mut t: std.Tape) {
+    let big_max: u32 = 1_900_000 + (t.pick(1_200_000)).to_u32()
+    let big_min: u32 = 400_000 + (t.pick(500_000)).to_u32()
+    let base_ms: u64 = t.pick(10_000_000)
+
+    // 1. Touch pre-boost invariant even at util=50, expires strictly after 140 ms
+    let st_t = fresh_state()
+    zero_alloc_touch(mut st_t, base_ms)
+    let in_dt: u64 = t.pick(TOUCH_WINDOW_MS + 1)
+    let f_in = zero_alloc_next(mut st_t, 50, 1024, big_max, big_min, big_min, 0, wrap_add_u64(base_ms, in_dt), 0)
+    let expected_floor: u32 = ((big_max.to_u64() * TOUCH_FLOOR_BIG_PCT) / 100).to_u32()
+    let eff_floor: u32 = if expected_floor < big_min { big_min } else { expected_floor }
+    assert st_t.mode == MODE_TOUCH_ANTICIPATE
+    assert f_in >= eff_floor
+    assert f_in <= big_max
+
+    let out_dt: u64 = TOUCH_WINDOW_MS + 1 + t.pick(500)
+    let f_out = zero_alloc_next(mut st_t, 50, 1024, big_max, big_min, f_in, 0, wrap_add_u64(base_ms, out_dt), 0)
+    assert st_t.mode == MODE_FRAME_LOCK
+    assert f_out >= big_min && f_out <= big_max
+
+    // 2. Thermal glide entry at >= 58C and cooling recovery to FrameLock
+    let st_th = fresh_state()
+    let hot_mc: i32 = 58_000 + (t.pick(35_000)).to_i32()
+    zero_alloc_temp(mut st_th, hot_mc, base_ms)
+    let f_hot = zero_alloc_next(mut st_th, 900, 1024, big_max, big_min, big_max, 0, base_ms, 0)
+    assert st_th.mode == MODE_THERMAL_GLIDE
+    assert st_th.thermal_glides == 1
+    assert f_hot >= big_min && f_hot <= big_max
+
+    // Cool to <= 54C over 1000ms -> negative dT/dt -> cleanly returns to FrameLock
+    let cool_mc: i32 = 40_000 + (t.pick(14_000)).to_i32()
+    zero_alloc_temp(mut st_th, cool_mc, wrap_add_u64(base_ms, 1000))
+    let f_cool = zero_alloc_next(mut st_th, 500, 1024, big_max, big_min, f_hot, 0, wrap_add_u64(base_ms, 1000), 0)
+    assert st_th.mode == MODE_FRAME_LOCK
+    assert f_cool >= big_min && f_cool <= big_max
+}
+
+test "zero-initialized kzalloc state works safely without init" {
+    let st = NeuroGovState {
+        mode: 0
+        prev_freq: 0
+        last_temp_mc: 0
+        temp_vel_mc: 0
+        ewma_util: 0
+        last_touch_ms: 0
+        last_temp_ms: 0
+        ticks: 0
+        touch_boosts: 0
+        eco_ticks: 0
+        thermal_glides: 0
+        frame_locks: 0
+    }
+    // Screen on at t=50ms with zero prior touches must NOT falsely trigger TouchAnticipate
+    let f = zero_alloc_next(mut st, 300, 1024, 2_000_000, 500_000, 500_000, 0, 50, 0)
+    assert st.mode == MODE_FRAME_LOCK
+    assert f >= 500_000 && f <= 2_000_000
+}
+
+test "export entry points direct parity" {
+    let st = fresh_state()
+    blood_neuro_init(mut st)
+    blood_neuro_on_touch(mut st, 10_000)
+    assert st.mode == MODE_TOUCH_ANTICIPATE
+    assert st.touch_boosts == 1
+    blood_neuro_update_temp(mut st, 42_000, 10_000)
+    blood_neuro_update_temp(mut st, 43_000, 10_500)
+    let f = blood_neuro_next_freq(mut st, 50, 1024, 2_450_000, 850_000, 850_000, 0, 10_050, 30)
+    assert st.mode == MODE_TOUCH_ANTICIPATE
+    assert f >= 1_911_000
+    assert f <= 2_450_000
+}

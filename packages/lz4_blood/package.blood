@@ -1,0 +1,6 @@
+Package {
+    name: "lz4_blood"
+    ffi: Ffi {
+        symbols: ["blood_lz4_*"]
+    }
+}

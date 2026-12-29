@@ -1,0 +1,203 @@
+priv fn fresh_state() -> BloodSugovState {
+    BloodSugovState {
+        ewma_util: 0
+        prev_freq: 0
+        boost_ticks: 0
+        calls: 0
+        boosts: 0
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_step(
+    mut st: BloodSugovState,
+    util: u64,
+    max_cap: u64,
+    max_freq: u32,
+    min_freq: u32,
+    cur_freq: u32,
+    iowait_boost: u32,
+    mode: u32,
+) -> u32 {
+    sugov_next_freq_core(mut st, util, max_cap, max_freq, min_freq, cur_freq, iowait_boost, mode)
+}
+
+test "mode 0 exact 1.25x headroom parity" {
+    let st = fresh_state()
+    // 512 / 1024 = 50% -> 1.25x = 640 / 1024 -> 640 * 2_000_000 / 1024 = 1_250_000 kHz
+    let f = zero_alloc_step(mut st, 512, 1024, 2000000, 500000, 1000000, 0, 0)
+    assert f == 1250000
+    assert st.calls == 1
+    assert st.prev_freq == 1250000
+
+    // 256 / 1024 = 25% -> 1.25x = 320 / 1024 -> 625_000 kHz
+    let f2 = zero_alloc_step(mut st, 256, 1024, 2000000, 500000, f, 0, 0)
+    assert f2 == 625000
+    assert st.calls == 2
+
+    // Low util clamps to min_freq
+    let f3 = zero_alloc_step(mut st, 10, 1024, 2000000, 500000, f2, 0, 0)
+    assert f3 == 500000
+
+    // 80% tipping point: 820 + 205 = 1025 >= 1024 -> clamps to max_freq
+    let f4 = zero_alloc_step(mut st, 820, 1024, 2000000, 500000, f3, 0, 0)
+    assert f4 == 2000000
+
+    // Just below tipping point: 819 + 204 = 1023 -> 1023 * 2_000_000 / 1024 = 1_998_046
+    let f5 = zero_alloc_step(mut st, 819, 1024, 2000000, 500000, f4, 0, 0)
+    assert f5 == 1998046
+}
+
+test "edge cases: max_cap=0, util=0, util>max_cap, min_freq>max_freq" {
+    let st = fresh_state()
+
+    // max_cap == 0 with cur_freq in range -> returns clamped cur_freq, never traps
+    let f0 = zero_alloc_step(mut st, 500, 0, 2000000, 500000, 1200000, 0, 0)
+    assert f0 == 1200000
+    let f1 = zero_alloc_step(mut st, 500, 0, 2000000, 500000, 1200000, 512, 1)
+    assert f1 == 1200000
+    // max_cap == 0 with cur_freq == 0 and util == 0 -> min_freq
+    let f2 = zero_alloc_step(mut st, 0, 0, 2000000, 500000, 0, 0, 0)
+    assert f2 == 500000
+    let f3 = zero_alloc_step(mut st, 0, 0, 2000000, 500000, 0, 0, 1)
+    assert f3 == 500000
+    // max_cap == 0 with cur_freq == 0 and util > 0 -> max_freq
+    let f4 = zero_alloc_step(mut st, 100, 0, 2000000, 500000, 0, 0, 1)
+    assert f4 == 2000000
+
+    // util == 0 in both modes -> min_freq on cold state
+    let st0 = fresh_state()
+    assert zero_alloc_step(mut st0, 0, 1024, 2000000, 500000, 500000, 0, 0) == 500000
+    let st1 = fresh_state()
+    assert zero_alloc_step(mut st1, 0, 1024, 2000000, 500000, 500000, 0, 1) == 500000
+
+    // util > max_cap (including u64::MAX) -> saturates to max_freq without overflow
+    assert zero_alloc_step(mut st0, 5000, 1024, 2000000, 500000, 500000, 0, 0) == 2000000
+    assert zero_alloc_step(mut st0, std.u64.MAX, 1024, 2000000, 500000, 500000, 0, 0) == 2000000
+    assert zero_alloc_step(mut st1, std.u64.MAX, std.u64.MAX, 2000000, 500000, 500000, 0, 1) == 2000000
+
+    // min_freq > max_freq (e.g. thermal ceiling below policy->min) -> respects max_freq
+    assert zero_alloc_step(mut st0, 512, 1024, 1200000, 1800000, 1500000, 0, 0) == 1200000
+    assert zero_alloc_step(mut st1, 512, 1024, 1200000, 1800000, 1500000, 1024, 1) == 1200000
+    // All-zero bounds
+    assert zero_alloc_step(mut st1, 512, 1024, 0, 0, 0, 0, 1) == 0
+}
+
+test "mode 1 aggressive >60% ramp and iowait boost floor" {
+    let st = fresh_state()
+    // >60% util (650 / 1024 = 63.5%): 1.50x headroom -> 650 + 325 = 975 -> 975 * 2_000_000 / 1024 = 1_904_296
+    // Compare to stock 1.25x: 650 + 162 = 812 -> 1_585_937
+    let f_turbo = zero_alloc_step(mut st, 650, 1024, 2000000, 500000, 500000, 0, 1)
+    let st_stock = fresh_state()
+    let f_stock = zero_alloc_step(mut st_stock, 650, 1024, 2000000, 500000, 500000, 0, 0)
+    assert f_turbo > f_stock
+    assert f_turbo == 1904296
+    assert st.boost_ticks == 3
+    assert st.boosts == 1
+
+    // IO-wait boost floor: even with low util, iowait_boost=512 enforces 50% of max_freq (1_000_000)
+    let st_io = fresh_state()
+    let f_io = zero_alloc_step(mut st_io, 100, 1024, 2000000, 500000, 500000, 512, 1)
+    assert f_io == 1000000
+    assert st_io.boosts >= 1
+    // Full iowait_boost >= 1024 floors at max_freq
+    let f_io_max = zero_alloc_step(mut st_io, 0, 1024, 2000000, 500000, f_io, 2048, 1)
+    assert f_io_max == 2000000
+}
+
+test "mode 1 asymmetric ramp-up vs smooth ramp-down hysteresis" {
+    let st = fresh_state()
+    // Start idle
+    let f0 = zero_alloc_step(mut st, 100, 1024, 2000000, 500000, 500000, 0, 1)
+    assert f0 == 500000
+
+    // Sudden burst spike to 600 (+500 >= 256): snaps EWMA immediately!
+    let f_spike = zero_alloc_step(mut st, 600, 1024, 2000000, 500000, f0, 0, 1)
+    assert st.ewma_util == 600
+    assert f_spike == 1464843
+    assert st.boost_ticks == 3
+
+    // Sudden idle dip (util=0): smooth decay must NOT immediately collapse to min_freq!
+    let f_d1 = zero_alloc_step(mut st, 0, 1024, 2000000, 500000, f_spike, 0, 1)
+    assert f_d1 > 1000000
+    assert f_d1 < f_spike
+    assert st.ewma_util == 525
+
+    // Continued idle smoothly decays monotonically all the way down to min_freq (no stall)
+    let prev: u32 = f_d1
+    for _ in 0..80 {
+        let cur = zero_alloc_step(mut st, 0, 1024, 2000000, 500000, prev, 0, 1)
+        assert cur <= prev
+        assert cur >= 500000
+        prev = cur
+    }
+    assert prev == 500000
+    assert st.ewma_util == 0
+}
+
+test "zero-alloc budget across mixed workload trace" {
+    let st = fresh_state()
+    let cur: u32 = 500000
+    for i in 0..200 {
+        let util: u64 = (i * 73) % 1100
+        let io: u32 = if i % 11 == 0 { 512 } else { 0 }
+        let mode: u32 = (i & 1).to_u32()
+        cur = zero_alloc_step(mut st, util, 1024, 2000000, 500000, cur, io, mode)
+        assert cur >= 500000
+        assert cur <= 2000000
+    }
+    assert st.calls == 200
+}
+
+test "property: strict bounds, no traps, monotonic mode 0" (seed: u64, mut t: std.Tape) {
+    let st = fresh_state()
+    let max_cap_choice = t.pick(5)
+    let max_cap: u64 = match max_cap_choice {
+        0 => 0
+        1 => 1
+        2 => 1024
+        3 => t.pick(1000000) + 1
+        _ => std.u64.MAX - t.pick(1000)
+    }
+    let min_freq: u32 = (t.pick(3000000)).to_u32()
+    let max_freq: u32 = (t.pick(3000000)).to_u32()
+    let lo: u32 = if min_freq <= max_freq { min_freq } else { max_freq }
+    let hi: u32 = max_freq
+
+    for _ in 0..16 {
+        let util_kind = t.pick(4)
+        let util: u64 = match util_kind {
+            0 => 0
+            1 => if max_cap > 0 { t.pick(1025) } else { 0 }
+            2 => max_cap
+            _ => std.u64.MAX - t.pick(500)
+        }
+        let cur_freq: u32 = (t.pick(4000000)).to_u32()
+        let io: u32 = (t.pick(2048)).to_u32()
+        let mode: u32 = (t.pick(3)).to_u32()
+
+        let out = zero_alloc_step(mut st, util, max_cap, max_freq, min_freq, cur_freq, io, mode)
+        assert out >= lo
+        assert out <= hi
+    }
+
+    // Mode 0 monotonicity in utilization when max_cap > 0 and min_freq <= max_freq
+    if max_cap > 0 && min_freq <= max_freq {
+        let u1: u64 = t.pick(2048)
+        let u2: u64 = u1 + t.pick(2048)
+        let st_a = fresh_state()
+        let st_b = fresh_state()
+        let f1 = zero_alloc_step(mut st_a, u1, max_cap, max_freq, min_freq, min_freq, 0, 0)
+        let f2 = zero_alloc_step(mut st_b, u2, max_cap, max_freq, min_freq, min_freq, 0, 0)
+        assert f1 <= f2
+    }
+}
+
+test "export entry blood_sugov_next_freq direct parity" {
+    let st = fresh_state()
+    let f0 = blood_sugov_next_freq(mut st, 512, 1024, 2000000, 500000, 1000000, 0, 0)
+    assert f0 == 1250000
+    let f1 = blood_sugov_next_freq(mut st, 700, 1024, 2000000, 500000, f0, 512, 1)
+    assert f1 == 2000000
+    assert st.calls == 2
+}

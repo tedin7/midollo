@@ -1,0 +1,6 @@
+Package {
+    name: "sentinel_dpi_blood"
+    ffi: Ffi {
+        symbols: ["blood_sentinel_*"]
+    }
+}

@@ -1,0 +1,271 @@
+// Official RFC / specification test vectors & zero-heap checks for `crypto_ext_blood`:
+//   - XXHash64 (Cyan4973 / Linux lib/xxhash.c sanity vectors)
+//   - ChaCha20 (RFC 8439 Sections 2.3.2 & 2.4.2 + in-place + invalid-arg checks)
+//   - BLAKE2s-256 (RFC 7693 Appendix A + multi-block + streaming compress checks)
+
+@budget(max_heap_allocs: 0)
+priv fn xxh64_zero_alloc(data: [u8], seed: u64) -> u64 {
+    xxh64(data, seed)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chacha20_block_zero_alloc(state: [u32], mut out: [u8]) -> i32 {
+    chacha20_block(state, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chacha20_xor_zero_alloc(
+    key: [u32], nonce: [u32], counter: u32, src: [u8], mut dst: [u8],
+) -> i32 {
+    chacha20_xor(key, nonce, counter, src, mut dst)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chacha20_xor_inplace_zero_alloc(
+    key: [u32], nonce: [u32], counter: u32, mut buf: [u8],
+) -> i32 {
+    chacha20_xor_inplace(key, nonce, counter, mut buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blake2s_256_zero_alloc(data: [u8], mut out: [u8]) -> i32 {
+    blake2s_256(data, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blake2s_compress_zero_alloc(
+    mut h: [u32], block: [u8], t0: u32, t1: u32, is_last: u32,
+) -> i32 {
+    blake2s_compress(mut h, block, t0, t1, is_last)
+}
+
+@overflow(wrap)
+priv fn fill_xxh_sanity(mut buf: [u8]) {
+    let bg: u64 = 2654435761
+    let i: u64 = 0
+    while i < buf.len() {
+        buf[i] = (bg >> 56).to_u8()
+        bg = bg * bg
+        i += 1
+    }
+}
+
+priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// ============================================================================
+// XXHash64 tests
+// ============================================================================
+
+test "xxh64 official empty and string vectors (zero alloc)" {
+    let prime: u64 = 2654435761
+    let empty = b""
+    assert xxh64_zero_alloc(empty, 0) == 0xEF46_DB37_51D8_E999
+    assert xxh64_zero_alloc(empty, prime) == 0xAC75_FDA2_929B_17EF
+    assert xxh64_zero_alloc(b"abc", 0) == 0x44BC_2CF5_AD77_0999
+    assert xxh64_zero_alloc(b"Nobody inspects the spammish repetition", 0) == 0xFBCE_A83C_8A37_8BF1
+}
+
+test "xxh64 official sanity buffer lengths 1, 4, 14, 32, 64, 222" {
+    let prime: u64 = 2654435761
+    let buf = [0u8; 256]
+    fill_xxh_sanity(mut buf)
+
+    assert xxh64_zero_alloc(buf[0..1], 0) == 0xE934_A84A_DB05_2768
+    assert xxh64_zero_alloc(buf[0..1], prime) == 0x5014_6076_43A9_B4C3
+    assert xxh64_zero_alloc(buf[0..4], 0) == 0x3641_5A46_9684_3309
+    assert xxh64_zero_alloc(buf[0..4], prime) == 0x1881_C9A6_E4A4_9FC0
+    assert xxh64_zero_alloc(buf[0..14], 0) == 0xDA3E_9B54_227B_3CB8
+    assert xxh64_zero_alloc(buf[0..14], prime) == 0x5859_46D4_3CDD_64EB
+    assert xxh64_zero_alloc(buf[0..32], 0) == 0x37D1_C1F2_8CF1_A5BA
+    assert xxh64_zero_alloc(buf[0..32], prime) == 0x21BF_F305_8741_1B57
+    assert xxh64_zero_alloc(buf[0..64], 0) == 0x06F0_D709_EE1D_E362
+    assert xxh64_zero_alloc(buf[0..64], prime) == 0x2D4A_B7C9_66A2_C4A2
+    assert xxh64_zero_alloc(buf[0..222], 0) == 0x3FCA_4B3B_2083_EA58
+    assert xxh64_zero_alloc(buf[0..222], prime) == 0x5CB9_BD4D_E956_D19B
+}
+
+// ============================================================================
+// ChaCha20 (RFC 8439) tests
+// ============================================================================
+
+test "chacha20 RFC 8439 Section 2.3.2 block vector (zero alloc)" {
+    let state: [u32; 16] = [
+        0x6170_7865, 0x3320_646E, 0x7962_2D32, 0x6B20_6574,
+        0x0302_0100, 0x0706_0504, 0x0B0A_0908, 0x0F0E_0D0C,
+        0x1312_1110, 0x1716_1514, 0x1B1A_1918, 0x1F1E_1D1C,
+        0x0000_0001, 0x0900_0000, 0x4A00_0000, 0x0000_0000,
+    ]
+    let expected: [u8; 64] = [
+        0x10, 0xF1, 0xE7, 0xE4, 0xD1, 0x3B, 0x59, 0x15,
+        0x50, 0x0F, 0xDD, 0x1F, 0xA3, 0x20, 0x71, 0xC4,
+        0xC7, 0xD1, 0xF4, 0xC7, 0x33, 0xC0, 0x68, 0x03,
+        0x04, 0x22, 0xAA, 0x9A, 0xC3, 0xD4, 0x6C, 0x4E,
+        0xD2, 0x82, 0x64, 0x46, 0x07, 0x9F, 0xAA, 0x09,
+        0x14, 0xC2, 0xD7, 0x05, 0xD9, 0x8B, 0x02, 0xA2,
+        0xB5, 0x12, 0x9C, 0xD1, 0xDE, 0x16, 0x4E, 0xB9,
+        0xCB, 0xD0, 0x83, 0xE8, 0xA2, 0x50, 0x3C, 0x4E,
+    ]
+    let out = [0u8; 64]
+    let rc = chacha20_block_zero_alloc(state, mut out)
+    assert rc == 0
+    assert eq_bytes(out, expected)
+}
+
+test "chacha20 RFC 8439 Section 2.4.2 encryption + in-place + decrypt (zero alloc)" {
+    let key: [u32; 8] = [
+        0x0302_0100, 0x0706_0504, 0x0B0A_0908, 0x0F0E_0D0C,
+        0x1312_1110, 0x1716_1514, 0x1B1A_1918, 0x1F1E_1D1C,
+    ]
+    let nonce: [u32; 3] = [0x0000_0000, 0x4A00_0000, 0x0000_0000]
+    let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    let expected: [u8; 114] = [
+        0x6E, 0x2E, 0x35, 0x9A, 0x25, 0x68, 0xF9, 0x80,
+        0x41, 0xBA, 0x07, 0x28, 0xDD, 0x0D, 0x69, 0x81,
+        0xE9, 0x7E, 0x7A, 0xEC, 0x1D, 0x43, 0x60, 0xC2,
+        0x0A, 0x27, 0xAF, 0xCC, 0xFD, 0x9F, 0xAE, 0x0B,
+        0xF9, 0x1B, 0x65, 0xC5, 0x52, 0x47, 0x33, 0xAB,
+        0x8F, 0x59, 0x3D, 0xAB, 0xCD, 0x62, 0xB3, 0x57,
+        0x16, 0x39, 0xD6, 0x24, 0xE6, 0x51, 0x52, 0xAB,
+        0x8F, 0x53, 0x0C, 0x35, 0x9F, 0x08, 0x61, 0xD8,
+        0x07, 0xCA, 0x0D, 0xBF, 0x50, 0x0D, 0x6A, 0x61,
+        0x56, 0xA3, 0x8E, 0x08, 0x8A, 0x22, 0xB6, 0x5E,
+        0x52, 0xBC, 0x51, 0x4D, 0x16, 0xCC, 0xF8, 0x06,
+        0x81, 0x8C, 0xE9, 0x1A, 0xB7, 0x79, 0x37, 0x36,
+        0x5A, 0xF9, 0x0B, 0xBF, 0x74, 0xA3, 0x5B, 0xE6,
+        0xB4, 0x0B, 0x8E, 0xED, 0xF2, 0x78, 0x5E, 0x42,
+        0x87, 0x4D,
+    ]
+    assert pt.len() == 114
+
+    let ct = [0u8; 114]
+    let n = chacha20_xor_zero_alloc(key, nonce, 1, pt, mut ct)
+    assert n == 114
+    assert eq_bytes(ct, expected)
+
+    // In-place decrypt back to plaintext
+    let n2 = chacha20_xor_inplace_zero_alloc(key, nonce, 1, mut ct)
+    assert n2 == 114
+    assert eq_bytes(ct, pt)
+}
+
+test "chacha20 invalid arguments return -1" {
+    let short_key = [0u32; 7]
+    let ok_key = [0u32; 8]
+    let short_nonce = [0u32; 2]
+    let ok_nonce = [0u32; 3]
+    let src = [0u8; 32]
+    let short_dst = [0u8; 16]
+    let ok_dst = [0u8; 32]
+    let short_st = [0u32; 15]
+    let ok_st = [0u32; 16]
+    let short_blk = [0u8; 63]
+    let ok_blk = [0u8; 64]
+
+    assert chacha20_xor(short_key, ok_nonce, 0, src, mut ok_dst) == -1
+    assert chacha20_xor(ok_key, short_nonce, 0, src, mut ok_dst) == -1
+    assert chacha20_xor(ok_key, ok_nonce, 0, src, mut short_dst) == -1
+    assert chacha20_block(short_st, mut ok_blk) == -1
+    assert chacha20_block(ok_st, mut short_blk) == -1
+}
+
+// ============================================================================
+// BLAKE2s-256 (RFC 7693) tests
+// ============================================================================
+
+test "blake2s-256 RFC 7693 empty and abc vectors (zero alloc)" {
+    let empty = b""
+    let out = [0u8; 32]
+    let exp_empty: [u8; 32] = [
+        0x69, 0x21, 0x7A, 0x30, 0x79, 0x90, 0x80, 0x94,
+        0xE1, 0x11, 0x21, 0xD0, 0x42, 0x35, 0x4A, 0x7C,
+        0x1F, 0x55, 0xB6, 0x48, 0x2C, 0xA1, 0xA5, 0x1E,
+        0x1B, 0x25, 0x0D, 0xFD, 0x1E, 0xD0, 0xEE, 0xF9,
+    ]
+    assert blake2s_256_zero_alloc(empty, mut out) == 0
+    assert eq_bytes(out, exp_empty)
+
+    let exp_abc: [u8; 32] = [
+        0x50, 0x8C, 0x5E, 0x8C, 0x32, 0x7C, 0x14, 0xE2,
+        0xE1, 0xA7, 0x2B, 0xA3, 0x4E, 0xEB, 0x45, 0x2F,
+        0x37, 0x45, 0x8B, 0x20, 0x9E, 0xD6, 0x3A, 0x29,
+        0x4D, 0x99, 0x9B, 0x4C, 0x86, 0x67, 0x59, 0x82,
+    ]
+    assert blake2s_256_zero_alloc(b"abc", mut out) == 0
+    assert eq_bytes(out, exp_abc)
+}
+
+test "blake2s-256 block boundaries 64B, 65B, 128B and streaming compress" {
+    let out = [0u8; 32]
+
+    // Exact 64-byte block ('A' * 64)
+    let b64 = [0x41u8; 64]
+    let exp64: [u8; 32] = [
+        0xF8, 0x5B, 0x88, 0xE0, 0xAC, 0x55, 0x87, 0x24,
+        0x16, 0xD2, 0x02, 0xC5, 0xF4, 0x88, 0x1E, 0x7D,
+        0xBC, 0x9C, 0x72, 0x70, 0x54, 0x2E, 0xF7, 0x50,
+        0x74, 0xFF, 0x9B, 0x0A, 0x61, 0x0B, 0x5A, 0x0E,
+    ]
+    assert blake2s_256_zero_alloc(b64, mut out) == 0
+    assert eq_bytes(out, exp64)
+
+    // 65-byte input ('A' * 65)
+    let b65 = [0x41u8; 65]
+    let exp65: [u8; 32] = [
+        0x65, 0xBB, 0xA8, 0x61, 0x96, 0x9F, 0xCB, 0x5F,
+        0x1D, 0x8E, 0xC6, 0x9E, 0x1D, 0xBD, 0x3E, 0x89,
+        0x1F, 0x54, 0x6B, 0x02, 0x20, 0x3C, 0xE7, 0x3B,
+        0x27, 0x95, 0x8B, 0x95, 0x89, 0xA6, 0x78, 0x9D,
+    ]
+    assert blake2s_256_zero_alloc(b65, mut out) == 0
+    assert eq_bytes(out, exp65)
+
+    // 128-byte sequential input (0..127) via one-shot and streaming blake2s_compress
+    let b128 = [0u8; 128]
+    let i: u64 = 0
+    while i < 128 {
+        b128[i] = i.to_u8()
+        i += 1
+    }
+    let exp128: [u8; 32] = [
+        0x1F, 0xA8, 0x77, 0xDE, 0x67, 0x25, 0x9D, 0x19,
+        0x86, 0x3A, 0x2A, 0x34, 0xBC, 0xC6, 0x96, 0x2A,
+        0x2B, 0x25, 0xFC, 0xBF, 0x5C, 0xBE, 0xCD, 0x7E,
+        0xDE, 0x8F, 0x1F, 0xA3, 0x66, 0x88, 0xA7, 0x96,
+    ]
+    assert blake2s_256_zero_alloc(b128, mut out) == 0
+    assert eq_bytes(out, exp128)
+
+    // Verify streaming `blake2s_compress` matches one-shot `blake2s_256`
+    let h: [u32; 8] = [
+        0x6A09_E667 ^ 0x0101_0020, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A,
+        0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19,
+    ]
+    assert blake2s_compress_zero_alloc(mut h, b128[0..64], 64, 0, 0) == 0
+    assert blake2s_compress_zero_alloc(mut h, b128[64..128], 128, 0, 1) == 0
+    let j: u64 = 0
+    while j < 8 {
+        let w = std.bytes.load_u32_le(exp128, j * 4)
+        assert h[j] == w
+        j += 1
+    }
+
+    // Invalid arg checks
+    let short_out = [0u8; 31]
+    let short_h = [0u32; 7]
+    let short_blk = [0u8; 63]
+    assert blake2s_256(b"abc", mut short_out) == -1
+    assert blake2s_compress(mut short_h, b64, 64, 0, 1) == -1
+    assert blake2s_compress(mut h, short_blk, 63, 0, 1) == -1
+}

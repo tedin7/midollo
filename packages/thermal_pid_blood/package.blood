@@ -1,0 +1,6 @@
+Package {
+    name: "thermal_pid_blood"
+    ffi: Ffi {
+        symbols: ["blood_thermal_pid_*"]
+    }
+}

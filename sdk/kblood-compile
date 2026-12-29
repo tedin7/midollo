@@ -1,0 +1,496 @@
+#!/usr/bin/env bash
+# kblood-compile — Compile-Time-Verified Kernel Extension Builder for Linux 4.19 AArch64 (kBlood-BPF)
+#
+# Replaces runtime eBPF bytecode verification with deterministic compile-time proofs:
+#   1. Runs Blood unit/property + @budget(max_heap_allocs: 0) tests.
+#   2. Emits release LLVM IR with the fixed tedin7/blood compiler.
+#   3. Extracts export shard, inlines @.fn_* as private, internalizes helpers, and
+#      verifies 0 @__blood_rt_tls / thread_local / @__blood_export_enter / heap allocs in IR.
+#   4. Compiles freestanding AArch64 object with -mgeneral-regs-only -ffixed-x18
+#      and bounded stack frames (-Wframe-larger-than=1024 -Werror=frame-larger-than).
+#   5. Audits final ELF .o for 0 TLS relocs, 0 tpidr_el0, 0 x18, 0 FP/NEON, and
+#      0 forbidden undefined symbols, emitting <out_obj>.cert.json.
+set -euo pipefail
+
+usage() {
+    echo "Usage: $0 <plugin_dir> <export_prefix> <out_obj.o>" >&2
+    exit 2
+}
+
+if [ "$#" -ne 3 ]; then
+    usage
+fi
+
+PLUGIN_DIR_RAW="$1"
+EXPORT_PREFIX="$2"
+OUT_OBJ_RAW="$3"
+
+if [ ! -d "$PLUGIN_DIR_RAW" ]; then
+    echo "ERROR: plugin_dir not found: $PLUGIN_DIR_RAW" >&2
+    exit 1
+fi
+if [ -z "$EXPORT_PREFIX" ]; then
+    echo "ERROR: export_prefix must be non-empty" >&2
+    exit 1
+fi
+
+PLUGIN_DIR="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$PLUGIN_DIR_RAW")"
+OUT_OBJ="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$OUT_OBJ_RAW")"
+OUT_DIR="$(dirname "$OUT_OBJ")"
+CERT_PATH="${OUT_OBJ}.cert.json"
+
+mkdir -p "$OUT_DIR"
+
+# Default toolchain configuration (fixed tedin7/blood fork)
+export BLOOD_BIN="${BLOOD_BIN:-blood}"
+[ -n "${BLOOD_STD_STORE:-}" ] && export BLOOD_STD_STORE || true
+export BLOOD_CC="${BLOOD_CC:-clang}"
+export BLOOD_CPU="${BLOOD_CPU:-generic}"
+export BLOOD_JOBS="${BLOOD_JOBS:-4}"
+
+if [ ! -x "$BLOOD_BIN" ]; then
+    echo "ERROR: Blood compiler not executable at $BLOOD_BIN" >&2
+    exit 1
+fi
+if [ ! -d "$BLOOD_STD_STORE" ]; then
+    echo "ERROR: BLOOD_STD_STORE not found at $BLOOD_STD_STORE" >&2
+    exit 1
+fi
+
+CLANG_BIN="${CLANG_BIN:-$(command -v clang)}"
+OBJDUMP_BIN="${OBJDUMP_BIN:-$(command -v llvm-objdump || command -v aarch64-linux-gnu-objdump || command -v objdump)}"
+READELF_BIN="${READELF_BIN:-$(command -v readelf || command -v llvm-readelf)}"
+NM_BIN="${NM_BIN:-$(command -v nm || command -v llvm-nm)}"
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kblood-compile.XXXXXX")"
+cleanup() {
+    rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
+
+STORE_DB="${WORK_DIR}/blood_store"
+IR_DIR="${WORK_DIR}/ir_out"
+VERIFIED_LL="${WORK_DIR}/verified_core.ll"
+IR_META_JSON="${WORK_DIR}/ir_meta.json"
+
+echo "[kblood-compile] Plugin:        $PLUGIN_DIR"
+echo "[kblood-compile] Export prefix: $EXPORT_PREFIX"
+echo "[kblood-compile] Output object: $OUT_OBJ"
+
+echo "=== [1/5] Running Blood tests & @budget(max_heap_allocs: 0) proofs ==="
+(
+    cd "$PLUGIN_DIR"
+    "$BLOOD_BIN" --db "$STORE_DB" test
+)
+
+echo "=== [2/5] Emitting release LLVM IR (fixed tedin7/blood fork) ==="
+(
+    cd "$PLUGIN_DIR"
+    "$BLOOD_BIN" --db "$STORE_DB" build main --release --emit ir -o "$IR_DIR"
+)
+
+echo "=== [3/5] Extracting export shard & verifying IR invariants ==="
+python3 - "$IR_DIR" "$EXPORT_PREFIX" "$VERIFIED_LL" "$IR_META_JSON" <<'PY'
+import glob
+import json
+import os
+import re
+import sys
+
+ir_dir, export_prefix, out_ll, meta_json = sys.argv[1:5]
+esc_prefix = re.escape(export_prefix)
+export_def_re = re.compile(rf"^define\s+(?:dso_local\s+)?ccc\s+.*@({esc_prefix}[A-Za-z0-9_]*)\s*\(", re.M)
+
+shards = []
+for path in sorted(glob.glob(os.path.join(ir_dir, "*.ll"))):
+    text = open(path, "r", encoding="utf-8").read()
+    found = export_def_re.findall(text)
+    if found:
+        shards.append((path, text, found))
+
+if len(shards) != 1:
+    sys.exit(
+        f"ERROR: expected exactly 1 LLVM IR shard defining @{export_prefix}*, "
+        f"found {len(shards)}: {[s[0] for s in shards]}"
+    )
+
+shard_path, ir_text, exported_syms = shards[0]
+exported_syms = sorted(set(exported_syms))
+print(f"Using shard: {os.path.basename(shard_path)} (exports: {', '.join(exported_syms)})")
+
+# Collect all external @.fn_* constant declarations in the shard.
+ext_fn_re = re.compile(r"^(@\.fn_[0-9a-f]+)\s*=\s*external\b.*$", re.M)
+ext_fns = set(ext_fn_re.findall(ir_text))
+
+# Resolve definitions from entry / const shards (or any other shard) and mark private
+# so multiple Blood kernel extensions never collide on @.fn_* names.
+const_defs = {}
+search_files = sorted(
+    set(
+        glob.glob(os.path.join(ir_dir, "0004-entry.ll"))
+        + glob.glob(os.path.join(ir_dir, "000*-const_shard_*.ll"))
+        + glob.glob(os.path.join(ir_dir, "*.ll"))
+    )
+)
+fn_def_re = re.compile(r"^(@\.fn_[0-9a-f]+)\s*=\s*(?:hidden\s+|private\s+|internal\s+)?(unnamed_addr\s+constant\b.*)$")
+for src in search_files:
+    if src == shard_path:
+        continue
+    with open(src, "r", encoding="utf-8") as fh:
+        for line in fh:
+            m = fn_def_re.match(line)
+            if m and m.group(1) in ext_fns and m.group(1) not in const_defs:
+                const_defs[m.group(1)] = f"{m.group(1)} = private {m.group(2)}\n"
+
+missing = sorted(ext_fns - set(const_defs))
+if missing:
+    sys.exit(f"ERROR: missing @.fn_* constant definitions in IR shards: {missing}")
+
+# Rewrite IR: inline @.fn_* as private, privatize @.site_* comdats, and internalize hidden helpers.
+out_lines = []
+internalized_count = 0
+privatized_sites = 0
+for line in ir_text.splitlines(keepends=True):
+    m = re.match(r"^(@\.fn_[0-9a-f]+)\s*=\s*external\b.*$", line)
+    if m and m.group(1) in const_defs:
+        out_lines.append(const_defs[m.group(1)])
+        continue
+
+    # Drop comdat group declarations for @.site_* since we privatize @.site_* below.
+    if re.match(r"^\$\.site_\S+\s*=\s*comdat\b", line):
+        continue
+
+    # Privatize @.site_* blame descriptors so only exported symbols are global/weak.
+    if re.match(r"^@\.site_\S+\s*=\s*linkonce(?:_odr)?\s+hidden\b", line):
+        line = re.sub(r"^(@\.site_\S+\s*=\s*)linkonce(?:_odr)?\s+hidden\b", r"\1private", line, count=1)
+        line = re.sub(r",\s*comdat(?:\([^)]*\))?", "", line)
+        privatized_sites += 1
+        out_lines.append(line)
+        continue
+
+    # Internalize hidden fastcc helpers (e.g., main, std.ffi.Ptr.raw) so LLVM dead-strips
+    # unused code and sibling kernel plugins cannot collide at link time.
+    if re.match(r"^define\s+hidden\s+fastcc\b", line):
+        line = re.sub(r"^define\s+hidden\s+fastcc\b", "define internal fastcc", line, count=1)
+        internalized_count += 1
+    elif re.match(r"^define\s+hidden\s+ccc\b", line) and not export_def_re.match(line):
+        line = re.sub(r"^define\s+hidden\s+ccc\b", "define internal ccc", line, count=1)
+        internalized_count += 1
+
+    out_lines.append(line)
+
+verified_ir = "".join(out_lines)
+
+# Compile-time IR safety verification (inspect globals and function bodies; ignore unused declares).
+violations = []
+in_fn = False
+current_fn = None
+
+forbidden_body_patterns = [
+    ("blood_rt_tls", re.compile(r"@__blood_rt_tls\b")),
+    ("thread_local", re.compile(r"\bthread_local\b|@llvm\.threadlocal\.address\b")),
+    ("export_enter", re.compile(r"@__blood_export_(?:enter|leave)\b")),
+    (
+        "heap_alloc",
+        re.compile(
+            r"\b(?:call|tail\s+call|musttail\s+call|invoke)\b[^;\n]*@(?:malloc|calloc|realloc|free|posix_memalign|__blood_alloc|__blood_realloc|__blood_free)\b"
+        ),
+    ),
+]
+
+for lineno, raw_line in enumerate(verified_ir.splitlines(), 1):
+    line = raw_line.split(";", 1)[0].strip()
+    if not line:
+        continue
+    if line.startswith("define "):
+        in_fn = True
+        current_fn = line
+        if "thread_local" in line:
+            violations.append(f"line {lineno}: thread_local in function header: {line}")
+        continue
+    if in_fn and line == "}":
+        in_fn = False
+        current_fn = None
+        continue
+
+    if in_fn:
+        for tag, pat in forbidden_body_patterns:
+            if pat.search(line):
+                violations.append(f"line {lineno} [{tag}] in {current_fn}: {line}")
+    else:
+        # Global definitions / aliases (skip bare `declare` statements)
+        if not line.startswith("declare "):
+            if "@__blood_rt_tls" in line:
+                violations.append(f"line {lineno} [blood_rt_tls] global: {line}")
+            if re.search(r"\bthread_local\b", line):
+                violations.append(f"line {lineno} [thread_local] global: {line}")
+
+if violations:
+    sys.stderr.write("ERROR: Compile-time IR verification FAILED:\n")
+    for v in violations:
+        sys.stderr.write(f"  - {v}\n")
+    sys.exit(1)
+
+with open(out_ll, "w", encoding="utf-8") as fh:
+    fh.write(verified_ir)
+
+with open(meta_json, "w", encoding="utf-8") as fh:
+    json.dump(
+        {
+            "shard": os.path.basename(shard_path),
+            "inlined_fn_consts": len(const_defs),
+            "internalized_helpers": internalized_count,
+            "ir_exported_symbols": exported_syms,
+        },
+        fh,
+        indent=2,
+    )
+
+print(
+    f"PASS: IR verified (inlined {len(const_defs)} @.fn_* private consts, "
+    f"internalized {internalized_count} helpers, 0 TLS, 0 export_enter, 0 heap allocs)"
+)
+PY
+
+if [ "${KBLOOD_KEEP_IR:-0}" = "1" ]; then
+    cp "$VERIFIED_LL" "${OUT_OBJ}.ll"
+fi
+
+echo "=== [4/5] Compiling freestanding AArch64 object (bounded stack <= 1024B) ==="
+"$CLANG_BIN" -O2 \
+    -target aarch64-linux-gnu \
+    -ffreestanding \
+    -mgeneral-regs-only \
+    -ffixed-x18 \
+    -fno-pic \
+    -fno-stack-protector \
+    -fno-asynchronous-unwind-tables \
+    -Wframe-larger-than=1024 \
+    -Werror=frame-larger-than \
+    -Wno-override-module \
+    -c "$VERIFIED_LL" \
+    -o "$OUT_OBJ"
+
+echo "=== [5/5] Auditing AArch64 ELF object & emitting verification certificate ==="
+BLOOD_VER="$("$BLOOD_BIN" --version 2>&1 | head -n 1)"
+CLANG_VER="$("$CLANG_BIN" --version 2>&1 | head -n 1)"
+
+python3 - "$OUT_OBJ" "$CERT_PATH" "$PLUGIN_DIR" "$EXPORT_PREFIX" "$IR_META_JSON" \
+          "$OBJDUMP_BIN" "$READELF_BIN" "$NM_BIN" "$BLOOD_VER" "$CLANG_VER" <<'PY'
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+
+(
+    out_obj,
+    cert_path,
+    plugin_dir,
+    export_prefix,
+    ir_meta_path,
+    objdump_bin,
+    readelf_bin,
+    nm_bin,
+    blood_ver,
+    clang_ver,
+) = sys.argv[1:11]
+
+ir_meta = json.load(open(ir_meta_path, "r", encoding="utf-8"))
+
+def run_cmd(cmd):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if p.returncode != 0:
+        sys.exit(f"ERROR running {' '.join(cmd)}:\n{p.stderr}")
+    return p.stdout
+
+# 1. Check ELF relocations for any TLS relocation.
+relocs_out = run_cmd([readelf_bin, "-rW", out_obj])
+tls_reloc_lines = [
+    line.strip()
+    for line in relocs_out.splitlines()
+    if re.search(r"\bR_AARCH64_[A-Z0-9_]*(?:TLS|TPREL|DTPMOD|DTPREL)[A-Z0-9_]*\b", line)
+    or re.search(r"\bTLS\b", line, re.I)
+]
+if tls_reloc_lines:
+    sys.exit("FAIL: TLS relocation(s) found in object:\n  " + "\n  ".join(tls_reloc_lines))
+
+# 2. Disassemble .text and inspect every instruction for tpidr_el0, x18/w18, and FP/NEON.
+disasm_out = run_cmd([objdump_bin, "-d", out_obj])
+
+inst_re = re.compile(r"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2}\s+|[0-9a-fA-F]{8}\s+)\s*(\S+)(?:\s+(.*))?$")
+fp_mnemonic_re = re.compile(
+    r"^(?:"
+    r"fadd|fsub|fmul|fdiv|fmov|fmadd|fmsub|fnmadd|fnmsub|fcmp|fcmpe|fccmp|fccmpe|fcsel|"
+    r"fcvt[a-z0-9]*|scvtf|ucvtf|fsqrt|fabs|fneg|fmin[a-z0-9]*|fmax[a-z0-9]*|"
+    r"frint[a-z0-9]*|fjcvtzs|ld1r?|st1|ld2r?|st2|ld3r?|st3|ld4r?|st4|"
+    r"movi|mvni|dup|ins|umov|smov|cnt|tbl|tbx|zip1|zip2|uzp1|uzp2|trn1|trn2|ext|"
+    r"rev16|rev32|rev64|shl|ushr|sshr|sli|sri|uaddl|saddl|umull|smull|pmull|"
+    r"aes[a-z0-9]*|sha[0-9a-z]*|cmeq|cmgt|cmge|cmhi|cmhs|bit|bif|bsl"
+    r")$",
+    re.I,
+)
+# Match AArch64 vector/FP registers (v0..v31, q0..q31, d0..d31, s0..s31, h0..h31, b0..b31)
+# in operands only (after stripping symbol annotations like `<foo>` and comments `// ...`).
+fp_reg_re = re.compile(r"(?<![A-Za-z0-9_\.#])[vqdshb](?:3[01]|[12]?[0-9])(?:\.[0-9]*[bhsdq]|\[[0-9]+\])?(?![A-Za-z0-9_])", re.I)
+x18_re = re.compile(r"\b[xw]18\b", re.I)
+tpidr_re = re.compile(r"\btpidr(?:_el[0-3]|ro_el0)?\b", re.I)
+
+tpidr_hits = []
+x18_hits = []
+fp_hits = []
+total_insns = 0
+
+for line in disasm_out.splitlines():
+    m = inst_re.match(line)
+    if not m:
+        continue
+    total_insns += 1
+    mnemonic = m.group(1)
+    operands_raw = m.group(2) or ""
+    # Strip trailing symbol target `<...>` and comments `// ...` or `; ...`
+    operands_clean = re.sub(r"<[^>]*>", "", operands_raw)
+    operands_clean = re.split(r"//|;", operands_clean, maxsplit=1)[0]
+
+    if tpidr_re.search(mnemonic) or tpidr_re.search(operands_clean):
+        tpidr_hits.append(line.strip())
+    if x18_re.search(operands_clean):
+        x18_hits.append(line.strip())
+    if fp_mnemonic_re.match(mnemonic) or fp_reg_re.search(operands_clean):
+        # Allow scalar `rev16`/`rev32` on x/w regs; only flag if vector or FP mnemonic.
+        if mnemonic.lower() in ("rev16", "rev32") and not fp_reg_re.search(operands_clean):
+            continue
+        fp_hits.append(line.strip())
+
+if total_insns == 0:
+    sys.exit("FAIL: zero instructions disassembled from object file!")
+if tpidr_hits:
+    sys.exit("FAIL: tpidr_el0 instruction(s) found:\n  " + "\n  ".join(tpidr_hits))
+if x18_hits:
+    sys.exit("FAIL: x18/w18 register touch(es) found (breaks Shadow Call Stack):\n  " + "\n  ".join(x18_hits))
+if fp_hits:
+    sys.exit("FAIL: FP/NEON instruction(s) found:\n  " + "\n  ".join(fp_hits))
+
+# 3. Check undefined symbols against strict kernel allowlist.
+nm_u_out = run_cmd([nm_bin, "-u", out_obj])
+undef_syms = []
+for line in nm_u_out.splitlines():
+    parts = line.split()
+    if len(parts) >= 2 and parts[0] == "U":
+        undef_syms.append(parts[1])
+    elif len(parts) == 1:
+        undef_syms.append(parts[0])
+undef_syms = sorted(set(undef_syms))
+
+allowed_exact = {"memcpy", "memset", "memmove"}
+forbidden_undefs = [
+    s for s in undef_syms if s not in allowed_exact and not s.startswith("__blood_trap_")
+]
+if forbidden_undefs:
+    sys.exit(
+        f"FAIL: forbidden undefined symbol(s) found (allowlist: memcpy, memset, memmove, __blood_trap_*): "
+        f"{forbidden_undefs}"
+    )
+
+# 4. Collect global defined exported symbols.
+nm_def_out = run_cmd([nm_bin, "--defined-only", "-g", out_obj])
+exported_global_syms = []
+for line in nm_def_out.splitlines():
+    parts = line.split()
+    if len(parts) >= 3:
+        exported_global_syms.append(parts[2])
+exported_global_syms = sorted(set(exported_global_syms))
+
+matching_exports = [s for s in exported_global_syms if s.startswith(export_prefix)]
+if not matching_exports:
+    sys.exit(f"FAIL: no global exported symbols starting with '{export_prefix}' in {out_obj}")
+
+unexpected_globals = [s for s in exported_global_syms if not s.startswith(export_prefix)]
+if unexpected_globals:
+    sys.exit(
+        f"FAIL: unexpected global symbols leaked outside export prefix '{export_prefix}': "
+        f"{unexpected_globals}"
+    )
+
+# 5. Parse ELF64 section headers directly to extract raw .text bytes and compute SHA-256.
+elf_bytes = open(out_obj, "rb").read()
+if elf_bytes[:4] != b"\x7fELF" or elf_bytes[4] != 2 or elf_bytes[5] != 1:
+    sys.exit(f"FAIL: {out_obj} is not a little-endian ELF64 object")
+
+e_machine = struct.unpack_from("<H", elf_bytes, 18)[0]
+if e_machine != 183:  # EM_AARCH64 = 183
+    sys.exit(f"FAIL: expected EM_AARCH64 (183), got e_machine={e_machine}")
+
+e_shoff = struct.unpack_from("<Q", elf_bytes, 40)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", elf_bytes, 58)
+
+def read_shdr(idx):
+    off = e_shoff + idx * e_shentsize
+    return struct.unpack_from("<IIQQQQIIQQ", elf_bytes, off)
+
+shstr_shdr = read_shdr(e_shstrndx)
+shstr_off, shstr_size = shstr_shdr[4], shstr_shdr[5]
+shstrtab = elf_bytes[shstr_off : shstr_off + shstr_size]
+
+def section_name(name_off):
+    end = shstrtab.find(b"\x00", name_off)
+    return shstrtab[name_off:end].decode("utf-8", errors="replace")
+
+text_bytes = None
+section_sizes = {}
+for i in range(e_shnum):
+    sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, *_ = read_shdr(i)
+    name = section_name(sh_name)
+    if name in (".text", ".rodata", ".data", ".bss"):
+        section_sizes[name] = sh_size
+    if name == ".text":
+        text_bytes = elf_bytes[sh_offset : sh_offset + sh_size]
+
+if text_bytes is None or len(text_bytes) == 0:
+    sys.exit(f"FAIL: missing or empty .text section in {out_obj}")
+
+text_sha256 = hashlib.sha256(text_bytes).hexdigest()
+
+cert = {
+    "schema": "kblood-bpf.cert/v1",
+    "verdict": "VERIFIED_KERNEL_SAFE",
+    "plugin_dir": plugin_dir,
+    "export_prefix": export_prefix,
+    "object_file": out_obj,
+    "target": "aarch64-linux-gnu",
+    "compiler": {
+        "blood": blood_ver,
+        "clang": clang_ver,
+    },
+    "text_sha256": text_sha256,
+    "text_size_bytes": len(text_bytes),
+    "text_instructions": total_insns,
+    "object_size_bytes": len(elf_bytes),
+    "sections": section_sizes,
+    "exported_symbols": exported_global_syms,
+    "allowed_undefined_symbols": undef_syms,
+    "ir_audit": ir_meta,
+    "checks": {
+        "blood_tests_passed": True,
+        "ir_zero_blood_rt_tls": True,
+        "ir_zero_thread_local": True,
+        "ir_zero_export_enter": True,
+        "ir_zero_heap_allocs": True,
+        "max_stack_frame_bytes": 1024,
+        "bin_zero_tls_relocs": True,
+        "bin_zero_tpidr_el0": True,
+        "bin_zero_x18": True,
+        "bin_zero_fp_neon": True,
+        "bin_zero_forbidden_undefs": True,
+    },
+}
+
+with open(cert_path, "w", encoding="utf-8") as fh:
+    json.dump(cert, fh, indent=2)
+    fh.write("\n")
+
+print(f"PASS: Binary audit passed ({total_insns} AArch64 insns, .text={len(text_bytes)} B, sha256={text_sha256[:16]}...)")
+print(f"PASS: Verdict = VERIFIED_KERNEL_SAFE -> {cert_path}")
+PY

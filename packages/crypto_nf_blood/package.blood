@@ -1,0 +1,6 @@
+Package {
+    name: "crypto_nf_blood"
+    ffi: Ffi {
+        symbols: ["blood_sha256_*", "blood_nf_*"]
+    }
+}

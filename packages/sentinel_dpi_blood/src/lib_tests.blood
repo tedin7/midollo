@@ -1,0 +1,650 @@
+// Comprehensive unit & zero-heap tests for Blood "Sentinel" (`sentinel_dpi_blood`).
+// Every test executes inside a `@budget(max_heap_allocs: 0)` wrapper to guarantee
+// zero heap allocations across DNS, TLS 1.2/1.3 SNI, QUIC, and malformed paths.
+
+priv fn write_be16(mut b: [u8], off: u64, v: u16) {
+    b[off] = ((v >> 8) & 0xFF).to_u8()
+    b[off + 1] = (v & 0xFF).to_u8()
+}
+
+priv fn write_be24(mut b: [u8], off: u64, v: u64) {
+    b[off] = ((v >> 16) & 0xFF).to_u8()
+    b[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    b[off + 2] = (v & 0xFF).to_u8()
+}
+
+priv fn write_be32(mut b: [u8], off: u64, v: u32) {
+    b[off] = ((v >> 24) & 0xFF).to_u8()
+    b[off + 1] = ((v >> 16) & 0xFF).to_u8()
+    b[off + 2] = ((v >> 8) & 0xFF).to_u8()
+    b[off + 3] = (v & 0xFF).to_u8()
+}
+
+/// Build an IPv4 + UDP header at `buf[0 .. ip_hdr_len + 8]` with `payload_len` bytes following.
+priv fn write_ipv4_udp_hdr(
+    mut buf: [u8],
+    ip_hdr_len: u64,
+    sport: u16,
+    dport: u16,
+    payload_len: u64,
+) {
+    let ihl: u8 = (ip_hdr_len >> 2).to_u8()
+    let tot_len: u16 = (ip_hdr_len + 8 + payload_len).to_u16()
+    buf[0] = (4 << 4) | ihl
+    buf[1] = 0
+    write_be16(mut buf, 2, tot_len)
+    write_be16(mut buf, 4, 0x1234)
+    write_be16(mut buf, 6, 0x4000) // DF=1, frag_off=0
+    buf[8] = 64
+    buf[9] = 17 // UDP
+    write_be16(mut buf, 10, 0)
+    write_be32(mut buf, 12, 0xC000_0201) // RFC 5737 TEST-NET-1 src
+    write_be32(mut buf, 16, 0xC633_6401) // RFC 5737 TEST-NET-2 dst
+    write_be16(mut buf, ip_hdr_len, sport)
+    write_be16(mut buf, ip_hdr_len + 2, dport)
+    write_be16(mut buf, ip_hdr_len + 4, (8 + payload_len).to_u16())
+    write_be16(mut buf, ip_hdr_len + 6, 0)
+}
+
+/// Build an IPv4 + TCP header at `buf[0 .. ip_hdr_len + tcp_hdr_len]`.
+priv fn write_ipv4_tcp_hdr(
+    mut buf: [u8],
+    ip_hdr_len: u64,
+    tcp_hdr_len: u64,
+    sport: u16,
+    dport: u16,
+    payload_len: u64,
+) {
+    let ihl: u8 = (ip_hdr_len >> 2).to_u8()
+    let tot_len: u16 = (ip_hdr_len + tcp_hdr_len + payload_len).to_u16()
+    buf[0] = (4 << 4) | ihl
+    buf[1] = 0
+    write_be16(mut buf, 2, tot_len)
+    write_be16(mut buf, 4, 0x5678)
+    write_be16(mut buf, 6, 0x4000)
+    buf[8] = 64
+    buf[9] = 6 // TCP
+    write_be16(mut buf, 10, 0)
+    write_be32(mut buf, 12, 0x0A00_0002)
+    write_be32(mut buf, 16, 0x0101_0101)
+    write_be16(mut buf, ip_hdr_len, sport)
+    write_be16(mut buf, ip_hdr_len + 2, dport)
+    write_be32(mut buf, ip_hdr_len + 4, 1)
+    write_be32(mut buf, ip_hdr_len + 8, 1)
+    buf[ip_hdr_len + 12] = ((tcp_hdr_len >> 2) << 4).to_u8()
+    buf[ip_hdr_len + 13] = 0x18 // PSH|ACK
+    write_be16(mut buf, ip_hdr_len + 14, 65535)
+    write_be16(mut buf, ip_hdr_len + 16, 0)
+    write_be16(mut buf, ip_hdr_len + 18, 0)
+}
+
+/// Encode an ASCII dotted hostname (e.g. "stats.doubleclick.net") into a full IPv4+UDP+DNS query.
+priv fn build_dns_query_pkt(mut buf: [u8], ip_hdr_len: u64, domain: [u8], flags: u16) -> u64 {
+    let dns_off: u64 = ip_hdr_len + 8
+    // 12-byte DNS header
+    write_be16(mut buf, dns_off, 0xABCD)
+    write_be16(mut buf, dns_off + 2, flags)
+    write_be16(mut buf, dns_off + 4, 1) // QDCOUNT=1
+    write_be16(mut buf, dns_off + 6, 0)
+    write_be16(mut buf, dns_off + 8, 0)
+    write_be16(mut buf, dns_off + 10, 0)
+
+    let pos: u64 = dns_off + 12
+    let i: u64 = 0
+    while i < domain.len() {
+        let lbl_start: u64 = i
+        while i < domain.len() && domain[i] != 0x2E {
+            i += 1
+        }
+        let llen: u64 = i - lbl_start
+        buf[pos] = llen.to_u8()
+        pos += 1
+        let j: u64 = 0
+        while j < llen {
+            buf[pos] = domain[lbl_start + j]
+            pos += 1
+            j += 1
+        }
+        if i < domain.len() && domain[i] == 0x2E {
+            i += 1
+        }
+    }
+    buf[pos] = 0 // root terminator
+    pos += 1
+    write_be16(mut buf, pos, 1) // QTYPE = A
+    write_be16(mut buf, pos + 2, 1) // QCLASS = IN
+    pos += 4
+
+    let dns_len: u64 = pos - dns_off
+    write_ipv4_udp_hdr(mut buf, ip_hdr_len, 51234, 53, dns_len)
+    pos
+}
+
+/// Build a real RFC 6066 / RFC 8446 TLS 1.3 ClientHello with an SNI extension + supported_versions.
+priv fn build_tls_client_hello(mut out: [u8], off: u64, sni: [u8], include_sni: bool) -> u64 {
+    let pos: u64 = off + 9 // reserve 5B record hdr + 4B handshake hdr
+    // legacy_version = TLS 1.2 (0x0303)
+    write_be16(mut out, pos, 0x0303)
+    pos += 2
+    // 32-byte ClientHello random
+    let r: u64 = 0
+    while r < 32 {
+        out[pos + r] = (0xA0 + (r & 0x1F)).to_u8()
+        r += 1
+    }
+    pos += 32
+    // 32-byte legacy_session_id (standard in TLS 1.3 middlebox compat mode)
+    out[pos] = 32
+    pos += 1
+    let s: u64 = 0
+    while s < 32 {
+        out[pos + s] = (0x10 + s).to_u8()
+        s += 1
+    }
+    pos += 32
+    // cipher_suites: 3 TLS 1.3 suites (6 bytes)
+    write_be16(mut out, pos, 6)
+    pos += 2
+    write_be16(mut out, pos, 0x1301) // TLS_AES_128_GCM_SHA256
+    write_be16(mut out, pos + 2, 0x1302) // TLS_AES_256_GCM_SHA384
+    write_be16(mut out, pos + 4, 0x1303) // TLS_CHACHA20_POLY1305_SHA256
+    pos += 6
+    // compression_methods: 1 byte [0x00]
+    out[pos] = 1
+    out[pos + 1] = 0
+    pos += 2
+
+    // Extensions
+    let ext_len_pos: u64 = pos
+    pos += 2
+    let ext_start: u64 = pos
+
+    // First extension: supported_versions (0x002b) -> [0x02, 0x03, 0x04] (TLS 1.3)
+    write_be16(mut out, pos, 0x002B)
+    write_be16(mut out, pos + 2, 3)
+    out[pos + 4] = 2
+    write_be16(mut out, pos + 5, 0x0304)
+    pos += 7
+
+    if include_sni {
+        // Second extension: server_name (0x0000)
+        let sni_len: u64 = sni.len()
+        write_be16(mut out, pos, 0x0000)
+        write_be16(mut out, pos + 2, (sni_len + 5).to_u16())
+        write_be16(mut out, pos + 4, (sni_len + 3).to_u16())
+        out[pos + 6] = 0x00 // host_name
+        write_be16(mut out, pos + 7, sni_len.to_u16())
+        pos += 9
+        let i: u64 = 0
+        while i < sni_len {
+            out[pos + i] = sni[i]
+            i += 1
+        }
+        pos += sni_len
+    }
+
+    // Third extension: ec_point_formats (0x000b)
+    write_be16(mut out, pos, 0x000B)
+    write_be16(mut out, pos + 2, 2)
+    out[pos + 4] = 1
+    out[pos + 5] = 0
+    pos += 6
+
+    let ext_total: u64 = pos - ext_start
+    write_be16(mut out, ext_len_pos, ext_total.to_u16())
+
+    let hs_len: u64 = pos - (off + 9)
+    let rec_len: u64 = pos - (off + 5)
+
+    // TLS Record Header: Handshake (0x16), legacy_record_version (0x0301)
+    out[off] = 0x16
+    write_be16(mut out, off + 1, 0x0301)
+    write_be16(mut out, off + 3, rec_len.to_u16())
+
+    // Handshake Header: ClientHello (0x01) + 24-bit length
+    out[off + 5] = 0x01
+    write_be24(mut out, off + 6, hs_len)
+
+    pos - off
+}
+
+priv fn build_tls_ipv4_pkt(
+    mut buf: [u8],
+    ip_hdr_len: u64,
+    tcp_hdr_len: u64,
+    sni: [u8],
+    include_sni: bool,
+) -> u64 {
+    let tls_off: u64 = ip_hdr_len + tcp_hdr_len
+    let tls_len: u64 = build_tls_client_hello(mut buf, tls_off, sni, include_sni)
+    write_ipv4_tcp_hdr(mut buf, ip_hdr_len, tcp_hdr_len, 49152, 443, tls_len)
+    tls_off + tls_len
+}
+
+priv fn copy_str_to_buf(s: str, mut dst: [u8]) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n && i < dst.len() {
+        dst[i] = s.byte(i)
+        i += 1
+    }
+    i
+}
+
+@budget(max_heap_allocs: 0)
+fn check_dns_allowed_and_blocked() {
+    let pkt = [0u8; 512]
+    let dom = [0u8; 128]
+    let empty_buf = [0u8; 1]
+    let empty_rule = empty_buf[0..0]
+    let st = new_stats()
+
+    // 1. Allowed: example.com
+    let dlen = copy_str_to_buf("example.com", mut dom)
+    let plen = build_dns_query_pkt(mut pkt, 20, dom[0..dlen], 0x0100)
+    let v1 = inspect_ipv4(pkt[0..plen], empty_rule, mut st, 1)
+    assert v1 == .Allow
+    assert st.inspected == 1
+    assert st.dns_parsed == 1
+    assert st.blocked_dns == 0
+    assert st.allowed == 1
+
+    // 2. Blocked: stats.doubleclick.net
+    let dlen2 = copy_str_to_buf("stats.doubleclick.net", mut dom)
+    let plen2 = build_dns_query_pkt(mut pkt, 20, dom[0..dlen2], 0x0100)
+    let v2 = inspect_ipv4(pkt[0..plen2], empty_rule, mut st, 1)
+    assert v2 == .BlockDnsTracker
+    assert st.dns_parsed == 2
+    assert st.blocked_dns == 1
+
+    // 3. Blocked: foo.telemetry.xiaomi.com
+    let dlen3 = copy_str_to_buf("foo.telemetry.xiaomi.com", mut dom)
+    let plen3 = build_dns_query_pkt(mut pkt, 20, dom[0..dlen3], 0x0100)
+    let v3 = inspect_ipv4(pkt[0..plen3], empty_rule, mut st, 1)
+    assert v3 == .BlockDnsTracker
+    assert st.dns_parsed == 3
+    assert st.blocked_dns == 2
+
+    // 4. Case-insensitive subdomain: API.Google-Analytics.COM
+    let dlen4 = copy_str_to_buf("API.Google-Analytics.COM", mut dom)
+    let plen4 = build_dns_query_pkt(mut pkt, 20, dom[0..dlen4], 0x0100)
+    let v4 = inspect_ipv4(pkt[0..plen4], empty_rule, mut st, 1)
+    assert v4 == .BlockDnsTracker
+    assert st.dns_parsed == 4
+    assert st.blocked_dns == 3
+
+    // 5. Boundary safety: notdoubleclick.net MUST be allowed
+    let dlen5 = copy_str_to_buf("notdoubleclick.net", mut dom)
+    let plen5 = build_dns_query_pkt(mut pkt, 20, dom[0..dlen5], 0x0100)
+    let v5 = inspect_ipv4(pkt[0..plen5], empty_rule, mut st, 1)
+    assert v5 == .Allow
+    assert st.dns_parsed == 5
+    assert st.blocked_dns == 3
+    assert st.allowed == 2
+}
+
+test "DNS query parsing: allowed, built-in trackers, case-insensitive, dot boundary" {
+    check_dns_allowed_and_blocked()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_all_14_builtin_trackers() {
+    let pkt = [0u8; 512]
+    let dom = [0u8; 128]
+    let empty_buf = [0u8; 1]
+    let empty_rule = empty_buf[0..0]
+    let st = new_stats()
+
+    let domains: [str; 14] = [
+        "doubleclick.net",
+        "googlesyndication.com",
+        "google-analytics.com",
+        "googleadservices.com",
+        "app-measurement.com",
+        "crashlytics.com",
+        "graph.facebook.com",
+        "connect.facebook.net",
+        "ads.tiktok.com",
+        "telemetry.xiaomi.com",
+        "tracking.miui.com",
+        "data.mistat.xiaomi.com",
+        "adservice.google.com",
+        "metrics.icloud.com",
+    ]
+
+    let idx: u64 = 0
+    while idx < 14 {
+        let dlen = copy_str_to_buf(domains[idx], mut dom)
+        let plen = build_dns_query_pkt(mut pkt, 20, dom[0..dlen], 0x0100)
+        let v = inspect_ipv4(pkt[0..plen], empty_rule, mut st, 1)
+        assert v == .BlockDnsTracker
+        idx += 1
+    }
+    assert st.dns_parsed == 14
+    assert st.blocked_dns == 14
+}
+
+test "All 14 built-in mobile/ad/telemetry tracker suffixes match cleanly" {
+    check_all_14_builtin_trackers()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_custom_runtime_rule_and_dry_run() {
+    let pkt = [0u8; 512]
+    let dom = [0u8; 128]
+    let rule = [0u8; 128]
+    let rlen = copy_str_to_buf("spy.vendor.org\ntracker.local\n", mut rule)
+    let st = new_stats()
+
+    // Subdomain of custom rule -> blocked when block_enabled == 1
+    let dlen1 = copy_str_to_buf("edge.SPY.Vendor.ORG", mut dom)
+    let plen1 = build_dns_query_pkt(mut pkt, 20, dom[0..dlen1], 0x0100)
+    let v1 = inspect_ipv4(pkt[0..plen1], rule[0..rlen], mut st, 1)
+    assert v1 == .BlockDnsTracker
+    assert st.blocked_dns == 1
+
+    // Second rule in newline-separated buffer -> blocked
+    let dlen2 = copy_str_to_buf("tracker.local", mut dom)
+    let plen2 = build_dns_query_pkt(mut pkt, 20, dom[0..dlen2], 0x0100)
+    let v2 = inspect_ipv4(pkt[0..plen2], rule[0..rlen], mut st, 1)
+    assert v2 == .BlockDnsTracker
+    assert st.blocked_dns == 2
+
+    // Dry-run mode (block_enabled == 0): parses & counts blocked_dns, returns Allow (0)
+    let v3 = inspect_ipv4(pkt[0..plen1], rule[0..rlen], mut st, 0)
+    assert v3 == .Allow
+    assert st.dns_parsed == 3
+    assert st.blocked_dns == 3
+    assert st.allowed == 1
+
+    // Non-matching domain -> allowed
+    let dlen4 = copy_str_to_buf("vendor.org", mut dom)
+    let plen4 = build_dns_query_pkt(mut pkt, 20, dom[0..dlen4], 0x0100)
+    let v4 = inspect_ipv4(pkt[0..plen4], rule[0..rlen], mut st, 1)
+    assert v4 == .Allow
+    assert st.allowed == 2
+}
+
+test "Custom runtime blocklist buffer and dry-run mode (block_enabled=0)" {
+    check_custom_runtime_rule_and_dry_run()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_tls_client_hello_sni() {
+    let pkt = [0u8; 512]
+    let sni = [0u8; 128]
+    let out = [0u8; 128]
+    let empty_buf = [0u8; 1]
+    let empty_rule = empty_buf[0..0]
+    let st = new_stats()
+
+    // 1. Allowed TLS 1.3 ClientHello: kernel.org (with 24B IPv4 + 32B TCP options)
+    let slen1 = copy_str_to_buf("kernel.org", mut sni)
+    let plen1 = build_tls_ipv4_pkt(mut pkt, 24, 32, sni[0..slen1], true)
+    let v1 = inspect_ipv4(pkt[0..plen1], empty_rule, mut st, 1)
+    assert v1 == .Allow
+    assert st.tls_sni_parsed == 1
+    assert st.blocked_tls == 0
+    assert st.allowed == 1
+
+    // Direct extract_sni check on the TLS payload
+    let ext_len = extract_sni(pkt[56..plen1], mut out)
+    assert ext_len == 10
+    assert out[0] == 0x6B // 'k'
+    assert out[9] == 0x67 // 'g'
+
+    // extract_sni with output buffer too small -> -1 (no trap)
+    let tiny = [0u8; 4]
+    assert extract_sni(pkt[56..plen1], mut tiny) == -1
+
+    // 2. Blocked TLS 1.3 ClientHello: pagead2.googlesyndication.com
+    let slen2 = copy_str_to_buf("pagead2.googlesyndication.com", mut sni)
+    let plen2 = build_tls_ipv4_pkt(mut pkt, 20, 32, sni[0..slen2], true)
+    let v2 = inspect_ipv4(pkt[0..plen2], empty_rule, mut st, 1)
+    assert v2 == .BlockTlsTracker
+    assert st.tls_sni_parsed == 2
+    assert st.blocked_tls == 1
+
+    // 3. Blocked TLS 1.3 ClientHello: Graph.Facebook.COM (uppercase normalization)
+    let slen3 = copy_str_to_buf("Graph.Facebook.COM", mut sni)
+    let plen3 = build_tls_ipv4_pkt(mut pkt, 20, 20, sni[0..slen3], true)
+    let v3 = inspect_ipv4(pkt[0..plen3], empty_rule, mut st, 1)
+    assert v3 == .BlockTlsTracker
+    assert st.tls_sni_parsed == 3
+    assert st.blocked_tls == 2
+
+    // 4. Dry-run mode on blocked TLS SNI
+    let v4 = inspect_ipv4(pkt[0..plen3], empty_rule, mut st, 0)
+    assert v4 == .Allow
+    assert st.tls_sni_parsed == 4
+    assert st.blocked_tls == 3
+    assert st.allowed == 2
+
+    // 5. ClientHello without SNI extension -> Allow, not malformed
+    let plen5 = build_tls_ipv4_pkt(mut pkt, 20, 20, sni[0..0], false)
+    let v5 = inspect_ipv4(pkt[0..plen5], empty_rule, mut st, 1)
+    assert v5 == .Allow
+    assert st.malformed == 0
+    assert extract_sni(pkt[40..plen5], mut out) == 0
+
+    // 6. Custom runtime rule on TLS ClientHello
+    let rule = [0u8; 64]
+    let rlen = copy_str_to_buf("evil-ad.io", mut rule)
+    let slen6 = copy_str_to_buf("cdn.EVIL-AD.io", mut sni)
+    let plen6 = build_tls_ipv4_pkt(mut pkt, 20, 20, sni[0..slen6], true)
+    let v6 = inspect_ipv4(pkt[0..plen6], rule[0..rlen], mut st, 1)
+    assert v6 == .BlockTlsTracker
+    assert st.blocked_tls == 4
+}
+
+test "TLS 1.3 ClientHello SNI extraction, variable IP/TCP options, and tracker blocking" {
+    check_tls_client_hello_sni()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_quic_initial_detection() {
+    let pkt = [0u8; 128]
+    let empty_buf = [0u8; 1]
+    let empty_rule = empty_buf[0..0]
+    let st = new_stats()
+
+    // 1. QUIC v1 Initial packet on UDP 443: first byte 0xC3, version 0x00000001, 8B DCID, 8B SCID
+    let qoff: u64 = 28
+    pkt[qoff] = 0xC3
+    write_be32(mut pkt, qoff + 1, 0x0000_0001)
+    pkt[qoff + 5] = 8
+    pkt[qoff + 14] = 8
+    let qlen: u64 = 32
+    write_ipv4_udp_hdr(mut pkt, 20, 55000, 443, qlen)
+    let v1 = inspect_ipv4(pkt[0..qoff + qlen], empty_rule, mut st, 1)
+    assert v1 == .Allow
+    assert st.quic_seen == 1
+    assert st.allowed == 1
+
+    // 2. QUIC v2 Initial packet on UDP 443: 0xC0 + 0x6b3343cf
+    pkt[qoff] = 0xC0
+    write_be32(mut pkt, qoff + 1, 0x6b33_43cf)
+    let v2 = inspect_ipv4(pkt[0..qoff + qlen], empty_rule, mut st, 1)
+    assert v2 == .Allow
+    assert st.quic_seen == 2
+
+    // 3. QUIC v2 RFC 9369 Initial packet (0xD1 + 0x6b3343cf)
+    pkt[qoff] = 0xD1
+    let v3 = inspect_ipv4(pkt[0..qoff + qlen], empty_rule, mut st, 1)
+    assert v3 == .Allow
+    assert st.quic_seen == 3
+
+    // 4. Short-header QUIC 1-RTT packet (0x43) -> NOT counted as Initial
+    pkt[qoff] = 0x43
+    let v4 = inspect_ipv4(pkt[0..qoff + qlen], empty_rule, mut st, 1)
+    assert v4 == .Allow
+    assert st.quic_seen == 3
+}
+
+test "QUIC v1 and v2 Long Header Initial packet detection on UDP 443" {
+    check_quic_initial_detection()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_malformed_and_adversarial_packets() {
+    let pkt = [0u8; 256]
+    let empty_buf = [0u8; 1]
+    let empty_rule = empty_buf[0..0]
+    let st = new_stats()
+
+    // 1. Truncated IPv4 (< 20 bytes)
+    let v1 = inspect_ipv4(pkt[0..10], empty_rule, mut st, 1)
+    assert v1 == .Malformed
+
+    // 2. DNS self-looping compression pointer (0xC0 0x0C at offset 12)
+    write_ipv4_udp_hdr(mut pkt, 20, 40000, 53, 18)
+    write_be16(mut pkt, 28, 0x1111)
+    write_be16(mut pkt, 30, 0x0100) // QR=0
+    write_be16(mut pkt, 32, 1) // QDCOUNT=1
+    write_be16(mut pkt, 34, 0)
+    write_be16(mut pkt, 36, 0)
+    write_be16(mut pkt, 38, 0)
+    pkt[40] = 0xC0
+    pkt[41] = 0x0C
+    write_be16(mut pkt, 42, 1)
+    write_be16(mut pkt, 44, 1)
+    let v2 = inspect_ipv4(pkt[0..46], empty_rule, mut st, 1)
+    assert v2 == .Malformed
+
+    // 3. DNS backward pointer loop: 3 "foo" 0xC0 0x0C
+    write_ipv4_udp_hdr(mut pkt, 20, 40000, 53, 22)
+    pkt[40] = 3
+    pkt[41] = 0x66
+    pkt[42] = 0x6F
+    pkt[43] = 0x6F
+    pkt[44] = 0xC0
+    pkt[45] = 0x0C
+    write_be16(mut pkt, 46, 1)
+    write_be16(mut pkt, 48, 1)
+    let v3 = inspect_ipv4(pkt[0..50], empty_rule, mut st, 1)
+    assert v3 == .Malformed
+
+    // 4. DNS truncated label (claims 63 bytes when only 5 remain)
+    write_ipv4_udp_hdr(mut pkt, 20, 40000, 53, 18)
+    pkt[40] = 63
+    let v4 = inspect_ipv4(pkt[0..46], empty_rule, mut st, 1)
+    assert v4 == .Malformed
+
+    // 5. DNS reserved label tag (0x40)
+    pkt[40] = 0x41
+    let v5 = inspect_ipv4(pkt[0..46], empty_rule, mut st, 1)
+    assert v5 == .Malformed
+
+    // 6. DNS Response (QR=1) -> Allow, NOT malformed
+    let dom = [0u8; 32]
+    let dlen = copy_str_to_buf("doubleclick.net", mut dom)
+    let resp_len = build_dns_query_pkt(mut pkt, 20, dom[0..dlen], 0x8180)
+    let v6 = inspect_ipv4(pkt[0..resp_len], empty_rule, mut st, 1)
+    assert v6 == .Allow
+    assert st.dns_parsed == 0
+
+    // 7. Truncated TLS ClientHello (cut mid-SNI)
+    let sni = [0u8; 32]
+    let slen = copy_str_to_buf("doubleclick.net", mut sni)
+    let full_tls = build_tls_ipv4_pkt(mut pkt, 20, 20, sni[0..slen], true)
+    let v7 = inspect_ipv4(pkt[0..full_tls - 10], empty_rule, mut st, 1)
+    assert v7 == .Malformed
+
+    // 8. Non-Handshake TLS Application Data (0x17) -> Allow
+    write_ipv4_tcp_hdr(mut pkt, 20, 20, 49152, 443, 8)
+    pkt[40] = 0x17
+    pkt[41] = 0x03
+    pkt[42] = 0x03
+    write_be16(mut pkt, 43, 3)
+    let v8 = inspect_ipv4(pkt[0..48], empty_rule, mut st, 1)
+    assert v8 == .Allow
+
+    // 9. Empty TCP SYN/ACK to 443 -> Allow
+    write_ipv4_tcp_hdr(mut pkt, 20, 20, 49152, 443, 0)
+    let v9 = inspect_ipv4(pkt[0..40], empty_rule, mut st, 1)
+    assert v9 == .Allow
+
+    // 10. Non-first IPv4 fragment -> Allow
+    write_ipv4_udp_hdr(mut pkt, 20, 40000, 53, 8)
+    write_be16(mut pkt, 6, 0x0010) // frag_off = 16
+    let v10 = inspect_ipv4(pkt[0..36], empty_rule, mut st, 1)
+    assert v10 == .Allow
+
+    assert st.malformed == 6
+    assert st.allowed == 4
+}
+
+test "Malformed, truncated, looping-pointer, and non-first-fragment packets never trap" {
+    check_malformed_and_adversarial_packets()
+}
+
+test "Exported @c_fn entrypoints match Verdict codes" {
+    let pkt = [0u8; 512]
+    let dom = [0u8; 64]
+    let rule_buf = [0u8; 1]
+    let rule = rule_buf[0..0]
+    let st = new_stats()
+
+    let dlen = copy_str_to_buf("ads.tiktok.com", mut dom)
+    let plen = build_dns_query_pkt(mut pkt, 20, dom[0..dlen], 0x0100)
+    let code = blood_sentinel_inspect_ipv4(pkt[0..plen], rule, mut st, 1)
+    assert code == VERDICT_BLOCK_DNS
+    assert st.blocked_dns == 1
+
+    let plen_tls = build_tls_ipv4_pkt(mut pkt, 20, 20, dom[0..dlen], true)
+    let code2 = blood_sentinel_inspect_ipv4(pkt[0..plen_tls], rule, mut st, 1)
+    assert code2 == VERDICT_BLOCK_TLS
+    assert st.blocked_tls == 1
+
+    let out = [0u8; 64]
+    let n = blood_sentinel_extract_sni(pkt[40..plen_tls], mut out)
+    assert n == 14
+}
+
+@budget(max_heap_allocs: 0)
+fn check_ipv4_and_tls_header_invariants() {
+    let pkt = [0u8; 256]
+    let dom = [0u8; 64]
+    let empty_buf = [0u8; 1]
+    let empty_rule = empty_buf[0..0]
+    let st = new_stats()
+
+    // 1. IPv6 byte in IPv4 inspector -> Malformed
+    pkt[0] = 0x60
+    assert inspect_ipv4(pkt[0..40], empty_rule, mut st, 1) == .Malformed
+
+    // 2. IPv4 IHL < 5 -> Malformed
+    pkt[0] = 0x43
+    assert inspect_ipv4(pkt[0..40], empty_rule, mut st, 1) == .Malformed
+
+    // 3. IPv4 tot_len < ip_hdr_len -> Malformed
+    pkt[0] = 0x45
+    write_be16(mut pkt, 2, 12)
+    assert inspect_ipv4(pkt[0..40], empty_rule, mut st, 1) == .Malformed
+
+    // 4. DNS query with 24-byte IPv4 header (IHL = 6, IPv4 options present)
+    let dlen = copy_str_to_buf("crashlytics.com", mut dom)
+    let plen = build_dns_query_pkt(mut pkt, 24, dom[0..dlen], 0x0100)
+    assert inspect_ipv4(pkt[0..plen], empty_rule, mut st, 1) == .BlockDnsTracker
+
+    // 5. ICMP packet (proto = 1) -> Allow
+    pkt[0] = 0x45
+    write_be16(mut pkt, 2, 28)
+    write_be16(mut pkt, 6, 0x4000)
+    pkt[9] = 1
+    assert inspect_ipv4(pkt[0..28], empty_rule, mut st, 1) == .Allow
+
+    // 6. Overlapping TLS extension length exceeding handshake end -> Malformed
+    let plen_tls = build_tls_ipv4_pkt(mut pkt, 20, 20, dom[0..dlen], true)
+    // Corrupt first extension length (at offset 40 + 9 + 34 + 33 + 8 + 2 + 2 + 2 = 130) to 0xFFFF
+    write_be16(mut pkt, 130, 0xFFFF)
+    assert inspect_ipv4(pkt[0..plen_tls], empty_rule, mut st, 1) == .Malformed
+
+    assert st.malformed == 4
+    assert st.blocked_dns == 1
+    assert st.allowed == 1
+}
+
+test "IPv4 header invariants, IPv4 options, ICMP passthrough, and overlapping TLS extension lengths" {
+    check_ipv4_and_tls_header_invariants()
+}

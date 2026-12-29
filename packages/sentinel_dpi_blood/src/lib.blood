@@ -1,0 +1,793 @@
+// Blood "Sentinel" — Zero-VPN, zero-copy, memory-safe in-kernel DPI & Anti-Tracker
+// firewall for Linux 4.19.325 AArch64 (`vmlinux`).
+//
+// Freestanding guarantees:
+// - ZERO heap allocations (`@budget(max_heap_allocs: 0)` verified)
+// - ZERO TLS (`@__blood_rt_tls`, `tpidr_el0`)
+// - ZERO `x18` register touches (Shadow Call Stack safe)
+// - ZERO FP/NEON instructions
+// - ZERO libc / `std.sys` / `std.Unsafe` dependencies
+// - ZERO traps on any arbitrary, truncated, or adversarial packet input
+
+pub const VERDICT_ALLOW: u32 = 0
+pub const VERDICT_BLOCK_DNS: u32 = 1
+pub const VERDICT_BLOCK_TLS: u32 = 2
+pub const VERDICT_MALFORMED: u32 = 3
+
+priv const IP_PROTO_TCP: u8 = 6
+priv const IP_PROTO_UDP: u8 = 17
+priv const PORT_DNS: u16 = 53
+priv const PORT_HTTPS: u16 = 443
+
+priv const TLS_CONTENT_HANDSHAKE: u8 = 0x16
+priv const TLS_HS_CLIENT_HELLO: u8 = 0x01
+priv const TLS_EXT_SERVER_NAME: u16 = 0x0000
+priv const TLS_SNI_HOST_NAME: u8 = 0x00
+priv const TLS_VER_MIN: u16 = 0x0300
+priv const TLS_VER_MAX: u16 = 0x0304
+
+priv const QUIC_V1: u32 = 0x0000_0001
+priv const QUIC_V2: u32 = 0x6b33_43cf
+
+priv const MAX_DOMAIN_LEN: u64 = 255
+priv const MAX_DNS_LABELS: u64 = 128
+priv const MAX_DNS_JUMPS: u64 = 8
+
+/// 64-byte `@repr(C)` statistics block (8 x u64, zero implicit padding).
+@repr(C) @derive(Copy)
+pub struct SentinelStats {
+    pub inspected: u64
+    pub dns_parsed: u64
+    pub tls_sni_parsed: u64
+    pub quic_seen: u64
+    pub blocked_dns: u64
+    pub blocked_tls: u64
+    pub malformed: u64
+    pub allowed: u64
+}
+
+pub fn new_stats() -> SentinelStats {
+    SentinelStats {
+        inspected: 0,
+        dns_parsed: 0,
+        tls_sni_parsed: 0,
+        quic_seen: 0,
+        blocked_dns: 0,
+        blocked_tls: 0,
+        malformed: 0,
+        allowed: 0,
+    }
+}
+
+/// Explicit inspection verdict enum (eliminates magic status integers internally).
+@derive(Copy, Eq)
+pub enum Verdict {
+    Allow
+    BlockDnsTracker
+    BlockTlsTracker
+    Malformed
+}
+
+pub fn verdict_to_u32(v: Verdict) -> u32 {
+    match v {
+        .Allow => VERDICT_ALLOW,
+        .BlockDnsTracker => VERDICT_BLOCK_DNS,
+        .BlockTlsTracker => VERDICT_BLOCK_TLS,
+        .Malformed => VERDICT_MALFORMED,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SniOutcome {
+    Found(u64)
+    NoSni
+    NotHandshake
+    Malformed
+}
+
+@derive(Copy, Eq)
+priv enum DnsOutcome {
+    Query(u64)
+    NotQuery
+    Malformed
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn load_be16(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn load_be24(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 16) | (b[off + 1].to_u64() << 8) | b[off + 2].to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn load_be32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24)
+        | (b[off + 1].to_u32() << 16)
+        | (b[off + 2].to_u32() << 8)
+        | b[off + 3].to_u32()
+}
+
+@inline(always)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41 && b <= 0x5A {
+        b | 0x20
+    } else {
+        b
+    }
+}
+
+@inline(always)
+priv fn is_rule_delim(b: u8) -> bool {
+    b == 0x00 || b == 0x0A || b == 0x0D || b == 0x20 || b == 0x09 || b == 0x2C || b == 0x3B
+}
+
+/// Trim a single trailing '.' from a normalized lowercase domain buffer length.
+@inline(always)
+priv fn trim_trailing_dot(name: [u8], len: u64) -> u64 {
+    let n: u64 = len
+    if n > 0 && n <= name.len() && name[n - 1] == 0x2E {
+        n - 1
+    } else if n > name.len() {
+        name.len()
+    } else {
+        n
+    }
+}
+
+/// Exact or subdomain suffix match against a lowercase ASCII literal rule slice.
+/// `name[0..nlen]` must already be ASCII lowercase with no trailing dot.
+@inline(always)
+@overflow(wrap)
+priv fn matches_suffix_bytes(name: [u8], nlen: u64, rule: [u8], rstart: u64, rlen: u64) -> bool {
+    if rlen == 0 || nlen < rlen || rstart + rlen > rule.len() || nlen > name.len() {
+        return false
+    }
+    if nlen > rlen {
+        let dot_pos: u64 = nlen - rlen - 1
+        if name[dot_pos] != 0x2E {
+            return false
+        }
+    }
+    let start: u64 = nlen - rlen
+    let i: u64 = 0
+    while i < rlen {
+        if name[start + i] != ascii_lower(rule[rstart + i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv const BUILTIN_COM_RULES: [u8; 236] = [
+    // googlesyndication.com (21)
+    0x15, 0x67, 0x6F, 0x6F, 0x67, 0x6C, 0x65, 0x73, 0x79, 0x6E, 0x64, 0x69, 0x63, 0x61, 0x74, 0x69, 0x6F, 0x6E, 0x2E, 0x63, 0x6F, 0x6D,
+    // google-analytics.com (20)
+    0x14, 0x67, 0x6F, 0x6F, 0x67, 0x6C, 0x65, 0x2D, 0x61, 0x6E, 0x61, 0x6C, 0x79, 0x74, 0x69, 0x63, 0x73, 0x2E, 0x63, 0x6F, 0x6D,
+    // googleadservices.com (20)
+    0x14, 0x67, 0x6F, 0x6F, 0x67, 0x6C, 0x65, 0x61, 0x64, 0x73, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65, 0x73, 0x2E, 0x63, 0x6F, 0x6D,
+    // app-measurement.com (19)
+    0x13, 0x61, 0x70, 0x70, 0x2D, 0x6D, 0x65, 0x61, 0x73, 0x75, 0x72, 0x65, 0x6D, 0x65, 0x6E, 0x74, 0x2E, 0x63, 0x6F, 0x6D,
+    // crashlytics.com (15)
+    0x0F, 0x63, 0x72, 0x61, 0x73, 0x68, 0x6C, 0x79, 0x74, 0x69, 0x63, 0x73, 0x2E, 0x63, 0x6F, 0x6D,
+    // graph.facebook.com (18)
+    0x12, 0x67, 0x72, 0x61, 0x70, 0x68, 0x2E, 0x66, 0x61, 0x63, 0x65, 0x62, 0x6F, 0x6F, 0x6B, 0x2E, 0x63, 0x6F, 0x6D,
+    // ads.tiktok.com (14)
+    0x0E, 0x61, 0x64, 0x73, 0x2E, 0x74, 0x69, 0x6B, 0x74, 0x6F, 0x6B, 0x2E, 0x63, 0x6F, 0x6D,
+    // telemetry.xiaomi.com (20)
+    0x14, 0x74, 0x65, 0x6C, 0x65, 0x6D, 0x65, 0x74, 0x72, 0x79, 0x2E, 0x78, 0x69, 0x61, 0x6F, 0x6D, 0x69, 0x2E, 0x63, 0x6F, 0x6D,
+    // tracking.miui.com (17)
+    0x11, 0x74, 0x72, 0x61, 0x63, 0x6B, 0x69, 0x6E, 0x67, 0x2E, 0x6D, 0x69, 0x75, 0x69, 0x2E, 0x63, 0x6F, 0x6D,
+    // data.mistat.xiaomi.com (22)
+    0x16, 0x64, 0x61, 0x74, 0x61, 0x2E, 0x6D, 0x69, 0x73, 0x74, 0x61, 0x74, 0x2E, 0x78, 0x69, 0x61, 0x6F, 0x6D, 0x69, 0x2E, 0x63, 0x6F, 0x6D,
+    // adservice.google.com (20)
+    0x14, 0x61, 0x64, 0x73, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65, 0x2E, 0x67, 0x6F, 0x6F, 0x67, 0x6C, 0x65, 0x2E, 0x63, 0x6F, 0x6D,
+    // metrics.icloud.com (18)
+    0x12, 0x6D, 0x65, 0x74, 0x72, 0x69, 0x63, 0x73, 0x2E, 0x69, 0x63, 0x6C, 0x6F, 0x75, 0x64, 0x2E, 0x63, 0x6F, 0x6D,
+]
+
+priv const BUILTIN_NET_RULES: [u8; 37] = [
+    // doubleclick.net (15)
+    0x0F, 0x64, 0x6F, 0x75, 0x62, 0x6C, 0x65, 0x63, 0x6C, 0x69, 0x63, 0x6B, 0x2E, 0x6E, 0x65, 0x74,
+    // connect.facebook.net (20)
+    0x14, 0x63, 0x6F, 0x6E, 0x6E, 0x65, 0x63, 0x74, 0x2E, 0x66, 0x61, 0x63, 0x65, 0x62, 0x6F, 0x6F, 0x6B, 0x2E, 0x6E, 0x65, 0x74,
+]
+
+/// Exact or subdomain suffix match against an already-lowercase built-in rule slice.
+@inline(always)
+@overflow(wrap)
+priv fn matches_suffix_lower(name: [u8], nlen: u64, table: [u8], rstart: u64, rlen: u64) -> bool {
+    if rlen == 0 || nlen < rlen || rstart + rlen > table.len() || nlen > name.len() {
+        return false
+    }
+    if nlen > rlen {
+        let dot_pos: u64 = nlen - rlen - 1
+        if name[dot_pos] != 0x2E {
+            return false
+        }
+    }
+    let start: u64 = nlen - rlen
+    let i: u64 = 0
+    while i < rlen {
+        if name[start + i] != table[rstart + i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Walk a length-prefixed flat lowercase rule table (zero heap, zero `str` drop glue).
+@overflow(wrap)
+priv fn matches_rule_table(name: [u8], nlen: u64, table: [u8]) -> bool {
+    let tlen: u64 = table.len()
+    let pos: u64 = 0
+    while pos < tlen {
+        let rlen: u64 = table[pos].to_u64()
+        if rlen == 0 || pos + 1 + rlen > tlen {
+            break
+        }
+        if matches_suffix_lower(name, nlen, table, pos + 1, rlen) {
+            return true
+        }
+        pos += 1 + rlen
+    }
+    false
+}
+
+/// Built-in tracker & mobile telemetry suffix blocklist (14 real tracker domains).
+/// Fast-pathed on the final byte (`m` for `.com`, `t` for `.net`) to reject non-matches in O(1).
+priv fn matches_builtin_blocklist(name: [u8], raw_len: u64) -> bool {
+    let nlen: u64 = trim_trailing_dot(name, raw_len)
+    if nlen < 14 || nlen > name.len() {
+        return false
+    }
+    let last: u8 = name[nlen - 1]
+    if last == 0x6D {
+        return matches_rule_table(name, nlen, BUILTIN_COM_RULES)
+    }
+    if last == 0x74 {
+        return matches_rule_table(name, nlen, BUILTIN_NET_RULES)
+    }
+    false
+}
+
+/// Match against runtime custom suffix buffer (from `/proc/net/blood_sentinel`).
+/// Supports either a single suffix or multiple rules separated by newline/comma/space/semicolon.
+@overflow(wrap)
+priv fn matches_custom_blocklist(name: [u8], raw_len: u64, custom_block: [u8]) -> bool {
+    let clen: u64 = custom_block.len()
+    if clen == 0 {
+        return false
+    }
+    let nlen: u64 = trim_trailing_dot(name, raw_len)
+    if nlen == 0 {
+        return false
+    }
+    let pos: u64 = 0
+    while pos < clen {
+        // Skip leading delimiters
+        while pos < clen && is_rule_delim(custom_block[pos]) {
+            pos += 1
+        }
+        if pos >= clen {
+            break
+        }
+        let start: u64 = pos
+        while pos < clen && !is_rule_delim(custom_block[pos]) {
+            pos += 1
+        }
+        let end: u64 = pos
+        // Strip leading '.' (e.g. ".example.com") and trailing '.'
+        let rstart: u64 = start
+        if rstart < end && custom_block[rstart] == 0x2E {
+            rstart += 1
+        }
+        let rend: u64 = end
+        if rend > rstart && custom_block[rend - 1] == 0x2E {
+            rend -= 1
+        }
+        let rlen: u64 = rend - rstart
+        if rlen > 0 && matches_suffix_bytes(name, nlen, custom_block, rstart, rlen) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_blocked_domain(name: [u8], raw_len: u64, custom_block: [u8]) -> bool {
+    if matches_builtin_blocklist(name, raw_len) {
+        return true
+    }
+    matches_custom_blocklist(name, raw_len, custom_block)
+}
+
+/// RFC 1035 DNS Query QNAME parser.
+/// Strictly bounds-checked on every offset; handles truncated, overlong, reserved-tag,
+/// and looping pointer labels cleanly with ZERO traps.
+@overflow(wrap)
+priv fn parse_dns_query(dns: [u8], mut out_name: [u8]) -> DnsOutcome {
+    let dlen: u64 = dns.len()
+    if dlen < 12 {
+        return .Malformed
+    }
+    let flags: u16 = load_be16(dns, 2)
+    // QR bit (0x8000): 0 = Query, 1 = Response
+    if (flags & 0x8000) != 0 {
+        return .NotQuery
+    }
+    let qdcount: u16 = load_be16(dns, 4)
+    if qdcount == 0 {
+        return .Malformed
+    }
+
+    let pos: u64 = 12
+    let out_len: u64 = 0
+    let labels: u64 = 0
+    let jumps: u64 = 0
+    let jumped: bool = false
+    let min_ptr: u64 = dlen
+    let qend_pos: u64 = 0
+    let max_out: u64 = if out_name.len() < MAX_DOMAIN_LEN { out_name.len() } else { MAX_DOMAIN_LEN }
+
+    while true {
+        if pos >= dlen || labels >= MAX_DNS_LABELS {
+            return .Malformed
+        }
+        let len_byte: u8 = dns[pos]
+        if len_byte == 0 {
+            if !jumped {
+                qend_pos = pos + 1
+            }
+            break
+        }
+        let tag: u8 = len_byte & 0xC0
+        if tag == 0xC0 {
+            // Compression pointer: 2 bytes required.
+            if pos + 1 >= dlen || jumps >= MAX_DNS_JUMPS {
+                return .Malformed
+            }
+            let ptr: u64 = ((len_byte & 0x3F).to_u64() << 8) | dns[pos + 1].to_u64()
+            // Pointer must point strictly backward into the DNS message body (>= 12)
+            // and strictly earlier than any previously visited jump target.
+            if ptr < 12 || ptr >= pos || ptr >= min_ptr || ptr >= dlen {
+                return .Malformed
+            }
+            if !jumped {
+                qend_pos = pos + 2
+                jumped = true
+            }
+            min_ptr = ptr
+            pos = ptr
+            jumps += 1
+            continue
+        }
+        if tag != 0x00 {
+            // Reserved RFC 1035 label type (0x40 / 0x80)
+            return .Malformed
+        }
+        let llen: u64 = len_byte.to_u64()
+        if llen == 0 || pos + 1 + llen > dlen {
+            return .Malformed
+        }
+        let need_dot: u64 = if out_len > 0 { 1 } else { 0 }
+        if out_len + need_dot + llen > max_out {
+            return .Malformed
+        }
+        if need_dot == 1 {
+            out_name[out_len] = 0x2E
+            out_len += 1
+        }
+        let i: u64 = 0
+        while i < llen {
+            let ch: u8 = dns[pos + 1 + i]
+            if ch == 0x00 {
+                return .Malformed
+            }
+            out_name[out_len] = ascii_lower(ch)
+            out_len += 1
+            i += 1
+        }
+        pos = pos + 1 + llen
+        labels += 1
+    }
+
+    // Question section requires QTYPE (2 bytes) + QCLASS (2 bytes) after QNAME.
+    if qend_pos + 4 > dlen {
+        return .Malformed
+    }
+    .Query(out_len)
+}
+
+/// RFC 6066 TLS 1.2 / 1.3 ClientHello SNI extractor.
+/// Strictly bounds-checked on every header/length/extension offset with ZERO traps.
+@overflow(wrap)
+priv fn parse_tls_client_hello_sni(tls: [u8], mut out_name: [u8]) -> SniOutcome {
+    let tlen: u64 = tls.len()
+    if tlen == 0 {
+        return .NotHandshake
+    }
+    if tls[0] != TLS_CONTENT_HANDSHAKE {
+        return .NotHandshake
+    }
+    if tlen < 5 {
+        return .Malformed
+    }
+    let rec_ver: u16 = load_be16(tls, 1)
+    if rec_ver < TLS_VER_MIN || rec_ver > TLS_VER_MAX {
+        return .Malformed
+    }
+    let rec_len: u64 = load_be16(tls, 3).to_u64()
+    if rec_len == 0 {
+        return .Malformed
+    }
+    let rec_full: u64 = 5 + rec_len
+    // Allow prefix-clamped SNI extraction on large multi-segment post-quantum TLS 1.3 ClientHellos (>= 256 B),
+    // while strictly rejecting short truncated/malformed records.
+    if rec_full > tlen && tlen < 256 {
+        return .Malformed
+    }
+    let is_partial: bool = rec_full > tlen
+    let rec_end: u64 = if is_partial { tlen } else { rec_full }
+
+    // TLS Handshake header: msg_type(1) + length(3)
+    if 9 > rec_end {
+        return .Malformed
+    }
+    let hs_type: u8 = tls[5]
+    if hs_type != TLS_HS_CLIENT_HELLO {
+        return .NoSni
+    }
+    let hs_len: u64 = load_be24(tls, 6)
+    if hs_len < 34 || (!is_partial && 9 + hs_len > rec_end) {
+        return .Malformed
+    }
+    let hs_end: u64 = if 9 + hs_len > rec_end { rec_end } else { 9 + hs_len }
+
+    // ClientHello: legacy_version(2) + random(32)
+    let pos: u64 = 9
+    if pos + 34 > hs_end {
+        return .Malformed
+    }
+    let client_ver: u16 = load_be16(tls, pos)
+    if client_ver < TLS_VER_MIN || client_ver > TLS_VER_MAX {
+        return .Malformed
+    }
+    pos += 34
+
+    // session_id: len(1) + bytes
+    if pos + 1 > hs_end {
+        return .Malformed
+    }
+    let sid_len: u64 = tls[pos].to_u64()
+    pos += 1
+    if sid_len > 32 || pos + sid_len > hs_end {
+        return .Malformed
+    }
+    pos += sid_len
+
+    // cipher_suites: len(2) + bytes (must be even and >= 2)
+    if pos + 2 > hs_end {
+        return .Malformed
+    }
+    let cs_len: u64 = load_be16(tls, pos).to_u64()
+    pos += 2
+    if cs_len < 2 || (cs_len & 1) != 0 || pos + cs_len > hs_end {
+        return .Malformed
+    }
+    pos += cs_len
+
+    // compression_methods: len(1) + bytes (must be >= 1)
+    if pos + 1 > hs_end {
+        return .Malformed
+    }
+    let cm_len: u64 = tls[pos].to_u64()
+    pos += 1
+    if cm_len < 1 || pos + cm_len > hs_end {
+        return .Malformed
+    }
+    pos += cm_len
+
+    // Extensions are optional in ClientHello
+    if pos == hs_end {
+        return .NoSni
+    }
+    if pos + 2 > hs_end {
+        return .Malformed
+    }
+    let ext_total: u64 = load_be16(tls, pos).to_u64()
+    pos += 2
+    if !is_partial && pos + ext_total > hs_end {
+        return .Malformed
+    }
+    let ext_end: u64 = if pos + ext_total > hs_end { hs_end } else { pos + ext_total }
+
+    while pos < ext_end {
+        if pos + 4 > ext_end {
+            return if is_partial { .NoSni } else { .Malformed }
+        }
+        let ext_type: u16 = load_be16(tls, pos)
+        let ext_len: u64 = load_be16(tls, pos + 2).to_u64()
+        pos += 4
+        if pos + ext_len > ext_end {
+            return if is_partial { .NoSni } else { .Malformed }
+        }
+        if ext_type == TLS_EXT_SERVER_NAME {
+            let sni_end: u64 = pos + ext_len
+            if pos + 2 > sni_end {
+                return .Malformed
+            }
+            let list_len: u64 = load_be16(tls, pos).to_u64()
+            let spos: u64 = pos + 2
+            if spos + list_len > sni_end {
+                return .Malformed
+            }
+            let list_end: u64 = spos + list_len
+            while spos < list_end {
+                if spos + 3 > list_end {
+                    return .Malformed
+                }
+                let name_type: u8 = tls[spos]
+                let name_len: u64 = load_be16(tls, spos + 1).to_u64()
+                spos += 3
+                if spos + name_len > list_end {
+                    return .Malformed
+                }
+                if name_type == TLS_SNI_HOST_NAME {
+                    if name_len == 0 || name_len > MAX_DOMAIN_LEN || name_len > out_name.len() {
+                        return .Malformed
+                    }
+                    let i: u64 = 0
+                    while i < name_len {
+                        let ch: u8 = tls[spos + i]
+                        if ch == 0x00 {
+                            return .Malformed
+                        }
+                        out_name[i] = ascii_lower(ch)
+                        i += 1
+                    }
+                    return .Found(name_len)
+                }
+                spos += name_len
+            }
+            return .NoSni
+        }
+        pos += ext_len
+    }
+
+    .NoSni
+}
+
+/// RFC 9000 / RFC 9369 QUIC Long Header Initial packet detector.
+@overflow(wrap)
+priv fn is_quic_initial(udp_payload: [u8]) -> bool {
+    let plen: u64 = udp_payload.len()
+    if plen < 7 {
+        return false
+    }
+    let b0: u8 = udp_payload[0]
+    let ver: u32 = load_be32(udp_payload, 1)
+    let hdr_ok: bool = if ver == QUIC_V1 {
+        (b0 & 0xF0) == 0xC0
+    } else if ver == QUIC_V2 {
+        (b0 & 0xF0) == 0xC0 || (b0 & 0xF0) == 0xD0
+    } else {
+        false
+    }
+    if !hdr_ok {
+        return false
+    }
+    let dcid_len: u64 = udp_payload[5].to_u64()
+    if dcid_len > 20 || 6 + dcid_len >= plen {
+        return false
+    }
+    let scid_len: u64 = udp_payload[6 + dcid_len].to_u64()
+    if scid_len > 20 || 7 + dcid_len + scid_len > plen {
+        return false
+    }
+    true
+}
+
+/// Pure Blood IPv4 DPI inspection engine.
+@overflow(wrap)
+pub fn inspect_ipv4(
+    pkt: [u8],
+    custom_block: [u8],
+    mut stats: SentinelStats,
+    block_enabled: u32,
+) -> Verdict {
+    stats.inspected += 1
+
+    let plen: u64 = pkt.len()
+    if plen < 20 {
+        stats.malformed += 1
+        return .Malformed
+    }
+
+    let v_ihl: u8 = pkt[0]
+    let ver: u8 = v_ihl >> 4
+    let ihl: u64 = (v_ihl & 0x0F).to_u64()
+    let ip_hdr_len: u64 = ihl << 2
+
+    if ver != 4 || ihl < 5 || ip_hdr_len > plen {
+        stats.malformed += 1
+        return .Malformed
+    }
+
+    let tot_len: u64 = load_be16(pkt, 2).to_u64()
+    if tot_len != 0 && tot_len < ip_hdr_len {
+        stats.malformed += 1
+        return .Malformed
+    }
+    let eff_len: u64 = if tot_len >= ip_hdr_len && tot_len < plen {
+        tot_len
+    } else {
+        plen
+    }
+
+    // Non-first IPv4 fragments carry no L4 port/header: pass through cleanly.
+    let frag_off: u16 = load_be16(pkt, 6) & 0x1FFF
+    if frag_off != 0 {
+        stats.allowed += 1
+        return .Allow
+    }
+
+    let proto: u8 = pkt[9]
+
+    if proto == IP_PROTO_UDP {
+        if eff_len < ip_hdr_len + 8 {
+            stats.malformed += 1
+            return .Malformed
+        }
+        let dport: u16 = load_be16(pkt, ip_hdr_len + 2)
+        let udp_len: u64 = load_be16(pkt, ip_hdr_len + 4).to_u64()
+        if udp_len != 0 && udp_len < 8 {
+            stats.malformed += 1
+            return .Malformed
+        }
+        let udp_end: u64 = if udp_len >= 8 && ip_hdr_len + udp_len < eff_len {
+            ip_hdr_len + udp_len
+        } else {
+            eff_len
+        }
+        let payload_start: u64 = ip_hdr_len + 8
+
+        if dport == PORT_DNS {
+            let name_buf = [0u8; 256]
+            let outcome = parse_dns_query(pkt[payload_start..udp_end], mut name_buf)
+            match outcome {
+                .Query(nlen) => {
+                    stats.dns_parsed += 1
+                    if is_blocked_domain(name_buf, nlen, custom_block) {
+                        stats.blocked_dns += 1
+                        if block_enabled != 0 {
+                            return .BlockDnsTracker
+                        }
+                    }
+                    stats.allowed += 1
+                    return .Allow
+                },
+                .NotQuery => {
+                    stats.allowed += 1
+                    return .Allow
+                },
+                .Malformed => {
+                    stats.malformed += 1
+                    return .Malformed
+                },
+            }
+        }
+
+        if dport == PORT_HTTPS {
+            if is_quic_initial(pkt[payload_start..udp_end]) {
+                stats.quic_seen += 1
+            }
+            stats.allowed += 1
+            return .Allow
+        }
+
+        stats.allowed += 1
+        return .Allow
+    }
+
+    if proto == IP_PROTO_TCP {
+        if eff_len < ip_hdr_len + 20 {
+            stats.malformed += 1
+            return .Malformed
+        }
+        let dport: u16 = load_be16(pkt, ip_hdr_len + 2)
+        let data_off: u64 = ((pkt[ip_hdr_len + 12] >> 4).to_u64()) << 2
+        if data_off < 20 || ip_hdr_len + data_off > eff_len {
+            stats.malformed += 1
+            return .Malformed
+        }
+        let payload_start: u64 = ip_hdr_len + data_off
+
+        if dport == PORT_HTTPS && payload_start < eff_len {
+            let sni_buf = [0u8; 256]
+            let outcome = parse_tls_client_hello_sni(pkt[payload_start..eff_len], mut sni_buf)
+            match outcome {
+                .Found(slen) => {
+                    stats.tls_sni_parsed += 1
+                    if is_blocked_domain(sni_buf, slen, custom_block) {
+                        stats.blocked_tls += 1
+                        if block_enabled != 0 {
+                            return .BlockTlsTracker
+                        }
+                    }
+                    stats.allowed += 1
+                    return .Allow
+                },
+                .NoSni => {
+                    stats.allowed += 1
+                    return .Allow
+                },
+                .NotHandshake => {
+                    stats.allowed += 1
+                    return .Allow
+                },
+                .Malformed => {
+                    stats.malformed += 1
+                    return .Malformed
+                },
+            }
+        }
+
+        stats.allowed += 1
+        return .Allow
+    }
+
+    stats.allowed += 1
+    .Allow
+}
+
+/// Extract normalized lowercase TLS ClientHello SNI hostname into `out_name`.
+/// Returns: >0 length written, 0 if non-ClientHello or no SNI, -1 if malformed / buffer too small.
+pub fn extract_sni(tls_payload: [u8], mut out_name: [u8]) -> i32 {
+    match parse_tls_client_hello_sni(tls_payload, mut out_name) {
+        .Found(n) => n.to_i32(),
+        .NoSni => 0,
+        .NotHandshake => 0,
+        .Malformed => -1,
+    }
+}
+
+/// Freestanding kernel C-ABI entrypoint:
+/// `uint32_t blood_sentinel_inspect_ipv4(const uint8_t *pkt_ptr, size_t pkt_len,
+///                                        const uint8_t *custom_ptr, size_t custom_len,
+///                                        SentinelStats *stats, uint32_t block_enabled);`
+@c_fn("blood_sentinel_inspect_ipv4", signal_safe: true)
+pub fn blood_sentinel_inspect_ipv4(
+    pkt: [u8],
+    custom_block: [u8],
+    mut stats: SentinelStats,
+    block_enabled: u32,
+) -> u32 {
+    verdict_to_u32(inspect_ipv4(pkt, custom_block, mut stats, block_enabled))
+}
+
+/// Freestanding kernel C-ABI entrypoint for TLS SNI extraction & benchmarking:
+/// `int32_t blood_sentinel_extract_sni(const uint8_t *tls_ptr, size_t tls_len,
+///                                      uint8_t *out_ptr, size_t out_len);`
+@c_fn("blood_sentinel_extract_sni", signal_safe: true)
+pub fn blood_sentinel_extract_sni(tls_payload: [u8], mut out_name: [u8]) -> i32 {
+    extract_sni(tls_payload, mut out_name)
+}
+
+/// Root entry point referencing both `@c_fn` symbols so tree-shaking retains them in `--emit ir`.
+@overflow(wrap)
+pub fn main() -> u8 {
+    let pkt = [0u8; 64]
+    let rule = [0u8; 1]
+    let st = new_stats()
+    let v = blood_sentinel_inspect_ipv4(pkt, rule, mut st, 1)
+    let out = [0u8; 64]
+    let sni_rc = blood_sentinel_extract_sni(pkt, mut out)
+    ((v.to_u64() + st.inspected + (sni_rc & 15).to_u64()) & 255).to_u8()
+}

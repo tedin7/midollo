@@ -1,0 +1,532 @@
+// BloodCC — Hybrid TCP Congestion Control State Machine for Linux 4.19 (AArch64)
+//
+// Design:
+// - Zero heap allocations, zero floating-point, zero libc/std.sys, zero TLS.
+// - Explicit 4-phase state machine (SlowStart, CongAvoid, RttThrottle, Recovery).
+// - HyStart delay-increase exit from SlowStart to prevent bufferbloat overshoot.
+// - RTT-gradient BDP tracking (BBR/Vegas-inspired) to drain standing queues cleanly.
+// - Cubic/high-speed convex-concave growth when RTT is clean.
+// - Gentle 0.75x multiplicative backoff on loss (vs Reno's harsh 0.5x) + fast convergence.
+// - Zero-stall loopback / sub-500us LAN fast path.
+//
+// Top-level `const` declarations — compiled cleanly with ZERO TLS / export-frame
+// overhead via our tedin7/blood compiler fix (`fix/export-load-const-def`, issue #11885).
+
+pub const PHASE_SLOW_START: u32 = 0
+pub const PHASE_CONG_AVOID: u32 = 1
+pub const PHASE_RTT_THROTTLE: u32 = 2
+pub const PHASE_RECOVERY: u32 = 3
+
+pub const MIN_CWND: u32 = 2
+pub const MAX_CWND: u32 = 1_048_576
+pub const MAX_RTT_US: u32 = 60_000_000
+pub const LAN_RTT_US: u32 = 500
+
+pub const HYSTART_MIN_SAMPLES: u32 = 8
+pub const HYSTART_DELAY_MIN_US: u32 = 4_000
+pub const HYSTART_DELAY_MAX_US: u32 = 16_000
+pub const HYSTART_LOW_WINDOW: u32 = 16
+
+pub const INFLATE_STREAK_ENTER: u32 = 3
+pub const MAX_EPOCH_ROUNDS: u32 = 100_000
+pub const U32_MAX: u32 = 0xFFFF_FFFF
+
+// Explicit state machine phase (eliminates implicit boolean flag combinations).
+@derive(Copy, Eq)
+pub enum Phase {
+    SlowStart
+    CongAvoid
+    RttThrottle
+    Recovery
+}
+
+// Fits strictly inside Linux 4.19's `u64 icsk_ca_priv[8]` (64 bytes max).
+// Layout: 14 x u32 = 56 bytes, 4-byte aligned, zero implicit padding.
+@repr(C) @derive(Copy)
+pub struct TcpBloodState {
+    pub phase: u32
+    pub min_rtt_us: u32
+    pub srtt_us: u32
+    pub curr_rtt_us: u32
+    pub last_ack: u32
+    pub round_acked: u32
+    pub sample_cnt: u32
+    pub cwnd_cnt: u32
+    pub last_max_cwnd: u32
+    pub prior_cwnd: u32
+    pub epoch_rounds: u32
+    pub bdp_est: u32
+    pub rtt_inflate_streak: u32
+    pub loss_count: u32
+}
+
+pub fn new_state() -> TcpBloodState {
+    TcpBloodState {
+        phase: PHASE_SLOW_START,
+        min_rtt_us: 0,
+        srtt_us: 0,
+        curr_rtt_us: 0,
+        last_ack: 0,
+        round_acked: 0,
+        sample_cnt: 0,
+        cwnd_cnt: 0,
+        last_max_cwnd: 0,
+        prior_cwnd: 0,
+        epoch_rounds: 0,
+        bdp_est: 0,
+        rtt_inflate_streak: 0,
+        loss_count: 0,
+    }
+}
+
+fn phase_from_u32(v: u32) -> Phase {
+    match v {
+        0 => .SlowStart,
+        1 => .CongAvoid,
+        2 => .RttThrottle,
+        3 => .Recovery,
+        _ => .CongAvoid,
+    }
+}
+
+fn phase_to_u32(p: Phase) -> u32 {
+    match p {
+        .SlowStart => PHASE_SLOW_START,
+        .CongAvoid => PHASE_CONG_AVOID,
+        .RttThrottle => PHASE_RTT_THROTTLE,
+        .Recovery => PHASE_RECOVERY,
+    }
+}
+
+fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+fn clamp_u64_to_u32(x: u64, lo: u32, hi: u32) -> u32 {
+    let lo64 = lo.to_u64()
+    let hi64 = hi.to_u64()
+    if x < lo64 {
+        lo
+    } else if x > hi64 {
+        hi
+    } else {
+        x.to_u32()
+    }
+}
+
+fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+@overflow(wrap)
+fn sat_add_u32(a: u32, b: u32) -> u32 {
+    let sum = a.to_u64() + b.to_u64()
+    if sum > U32_MAX.to_u64() {
+        U32_MAX
+    } else {
+        sum.to_u32()
+    }
+}
+
+// Modular TCP sequence progression helper (handles 32-bit wraparound cleanly).
+@overflow(wrap)
+fn seq_delta(ack: u32, prev: u32) -> u32 {
+    ack - prev
+}
+
+fn is_lan_or_unknown(min_rtt_us: u32) -> bool {
+    min_rtt_us == 0 || min_rtt_us <= LAN_RTT_US
+}
+
+@overflow(wrap)
+fn rtt_inflate_threshold(min_rtt_us: u32) -> u32 {
+    // 1.25x min_rtt + 2ms margin (bounded by max_rtt_us so never overflows u32).
+    let m = min_u32(min_rtt_us, MAX_RTT_US).to_u64()
+    let t = m + (m / 4) + 2_000
+    clamp_u64_to_u32(t, 2_000, MAX_RTT_US * 2)
+}
+
+@overflow(wrap)
+fn rtt_clean_threshold(min_rtt_us: u32) -> u32 {
+    // 1.125x min_rtt + 1ms margin.
+    let m = min_u32(min_rtt_us, MAX_RTT_US).to_u64()
+    let t = m + (m / 8) + 1_000
+    clamp_u64_to_u32(t, 1_000, MAX_RTT_US * 2)
+}
+
+fn hystart_delay_threshold(min_rtt_us: u32) -> u32 {
+    let eighth = min_u32(min_rtt_us, MAX_RTT_US) / 8
+    clamp_u32(eighth, HYSTART_DELAY_MIN_US, HYSTART_DELAY_MAX_US)
+}
+
+pub fn tcp_init(mut st: TcpBloodState) {
+    st.phase = PHASE_SLOW_START
+    st.min_rtt_us = 0
+    st.srtt_us = 0
+    st.curr_rtt_us = 0
+    st.last_ack = 0
+    st.round_acked = 0
+    st.sample_cnt = 0
+    st.cwnd_cnt = 0
+    st.last_max_cwnd = 0
+    st.prior_cwnd = 0
+    st.epoch_rounds = 0
+    st.bdp_est = 0
+    st.rtt_inflate_streak = 0
+    st.loss_count = 0
+}
+
+@export("blood_tcp_init")
+pub fn blood_tcp_init(mut st: TcpBloodState) {
+    tcp_init(mut st)
+}
+
+@overflow(wrap)
+pub fn tcp_pkts_acked(mut st: TcpBloodState, pkts_acked: u32, rtt_us: i32) {
+    // Ignore invalid/unavailable RTT samples (Linux passes rtt_us < 0 when unavailable).
+    if rtt_us <= 0 {
+        return
+    }
+
+    let raw_rtt = rtt_us.to_u32()
+    let rtt = clamp_u32(raw_rtt, 1, MAX_RTT_US)
+
+    // Track base propagation RTT (minimum observed RTT).
+    if st.min_rtt_us == 0 || rtt < st.min_rtt_us {
+        st.min_rtt_us = rtt
+    }
+
+    // Smoothed RTT EWMA: 7/8 * srtt + 1/8 * rtt.
+    if st.srtt_us == 0 {
+        st.srtt_us = rtt
+    } else {
+        let ewma = (st.srtt_us.to_u64() * 7 + rtt.to_u64()) / 8
+        st.srtt_us = clamp_u64_to_u32(ewma, 1, MAX_RTT_US)
+    }
+
+    // Track per-round minimum RTT and sample count for HyStart.
+    if st.curr_rtt_us == 0 || rtt < st.curr_rtt_us {
+        st.curr_rtt_us = rtt
+    }
+    if st.sample_cnt < 10_000 {
+        st.sample_cnt = st.sample_cnt + 1
+    }
+
+    // Zero-stall loopback / LAN guard: sub-500us links have scheduling jitter larger
+    // than propagation delay, so never trigger RTT-inflation throttling on LAN/loopback.
+    if st.min_rtt_us <= LAN_RTT_US {
+        st.rtt_inflate_streak = 0
+        return
+    }
+
+    // RTT-gradient queueing detection on WAN / WiFi / cellular links.
+    let inflate_th = rtt_inflate_threshold(st.min_rtt_us)
+    let clean_th = rtt_clean_threshold(st.min_rtt_us)
+
+    if rtt > inflate_th && st.srtt_us > inflate_th {
+        if st.rtt_inflate_streak < 1_000 {
+            st.rtt_inflate_streak = st.rtt_inflate_streak + 1
+        }
+    } else if rtt <= clean_th && pkts_acked > 0 {
+        st.rtt_inflate_streak = 0
+    } else if st.rtt_inflate_streak > 0 && rtt <= inflate_th {
+        st.rtt_inflate_streak = st.rtt_inflate_streak - 1
+    }
+}
+
+@export("blood_tcp_pkts_acked")
+pub fn blood_tcp_pkts_acked(mut st: TcpBloodState, pkts_acked: u32, rtt_us: i32) {
+    tcp_pkts_acked(mut st, pkts_acked, rtt_us)
+}
+
+@overflow(wrap)
+fn update_bdp(mut st: TcpBloodState, cwnd: u32, in_flight: u32, rtt_clean: bool) {
+    if !rtt_clean {
+        return
+    }
+    let obs = min_u32(in_flight, cwnd)
+    if obs == 0 {
+        return
+    }
+    if st.bdp_est == 0 {
+        st.bdp_est = obs
+    } else if obs > st.bdp_est {
+        // Fast upward tracking of available bandwidth-delay product.
+        let up = (st.bdp_est.to_u64() + obs.to_u64()) / 2
+        st.bdp_est = clamp_u64_to_u32(up, MIN_CWND, MAX_CWND)
+    } else {
+        // Gentle downward smoothing to avoid collapsing BDP on brief dips.
+        let down = (st.bdp_est.to_u64() * 7 + obs.to_u64()) / 8
+        st.bdp_est = clamp_u64_to_u32(down, MIN_CWND, MAX_CWND)
+    }
+}
+
+@overflow(wrap)
+fn advance_round(mut st: TcpBloodState, ack: u32, acked: u32, cwnd: u32) {
+    // Advance round counter whenever a full cwnd worth of packets has been ACKed.
+    let _delta_seq = seq_delta(ack, st.last_ack)
+    st.last_ack = ack
+
+    let acc = st.round_acked.to_u64() + acked.to_u64()
+    let raw_cwnd64 = max_u32(cwnd, MIN_CWND).to_u64()
+    let cwnd64: u64 = if raw_cwnd64 == 0 { 2 } else { raw_cwnd64 }
+    if acc >= cwnd64 {
+        let rounds = acc / cwnd64
+        let rem = acc % cwnd64
+        st.round_acked = rem.to_u32()
+        let next_epoch = st.epoch_rounds.to_u64() + rounds
+        st.epoch_rounds = clamp_u64_to_u32(next_epoch, 1, MAX_EPOCH_ROUNDS)
+        // New RTT round begins: reset HyStart round sample window.
+        st.curr_rtt_us = 0
+        st.sample_cnt = 0
+    } else {
+        st.round_acked = acc.to_u32()
+    }
+}
+
+@overflow(wrap)
+pub fn tcp_cong_avoid(
+    mut st: TcpBloodState,
+    ack: u32,
+    acked: u32,
+    snd_cwnd: u32,
+    ssthresh: u32,
+    in_flight: u32,
+    is_cwnd_limited: u32,
+) -> u32 {
+    let cwnd = clamp_u32(snd_cwnd, MIN_CWND, MAX_CWND)
+    if acked == 0 {
+        return cwnd
+    }
+
+    let is_lan = is_lan_or_unknown(st.min_rtt_us)
+    let rtt_clean = is_lan || st.srtt_us <= rtt_clean_threshold(st.min_rtt_us)
+
+    // Always track BDP when RTT is clean, even during app-limited intervals.
+    update_bdp(mut st, cwnd, in_flight, rtt_clean)
+
+    // Do not inflate cwnd while application-limited (RFC 7661).
+    if is_cwnd_limited == 0 {
+        st.last_ack = ack
+        return cwnd
+    }
+
+    let phase = phase_from_u32(st.phase)
+
+    // Evaluate explicit state transitions BEFORE applying phase growth law.
+    let next_phase: Phase = match phase {
+        .SlowStart => {
+            if cwnd >= ssthresh {
+                st.cwnd_cnt = 0
+                st.epoch_rounds = max_u32(st.epoch_rounds, 1)
+                .CongAvoid
+            } else if !is_lan
+                && cwnd >= HYSTART_LOW_WINDOW
+                && st.sample_cnt >= HYSTART_MIN_SAMPLES
+                && st.curr_rtt_us > 0
+                && st.curr_rtt_us > sat_add_u32(st.min_rtt_us, hystart_delay_threshold(st.min_rtt_us))
+            {
+                // HyStart delay-increase exit: queueing has started; exit slow start cleanly.
+                st.last_max_cwnd = max_u32(st.last_max_cwnd, cwnd)
+                st.bdp_est = max_u32(st.bdp_est, cwnd)
+                st.cwnd_cnt = 0
+                st.epoch_rounds = 1
+                .CongAvoid
+            } else {
+                .SlowStart
+            }
+        },
+        .CongAvoid => {
+            if !is_lan && st.rtt_inflate_streak >= INFLATE_STREAK_ENTER && cwnd > MIN_CWND * 2 {
+                st.cwnd_cnt = 0
+                .RttThrottle
+            } else {
+                .CongAvoid
+            }
+        },
+        .RttThrottle => {
+            if is_lan || st.rtt_inflate_streak == 0 {
+                st.cwnd_cnt = 0
+                .CongAvoid
+            } else {
+                .RttThrottle
+            }
+        },
+        .Recovery => {
+            if !is_lan && st.rtt_inflate_streak >= INFLATE_STREAK_ENTER && cwnd > MIN_CWND * 2 {
+                st.cwnd_cnt = 0
+                .RttThrottle
+            } else if st.epoch_rounds >= 2 && st.rtt_inflate_streak == 0 {
+                st.cwnd_cnt = 0
+                .CongAvoid
+            } else {
+                .Recovery
+            }
+        },
+    }
+
+    st.phase = phase_to_u32(next_phase)
+
+    let cwnd64: u64 = if cwnd == 0 { 2 } else { cwnd.to_u64() }
+
+    // Apply phase-specific cwnd evolution.
+    let new_cwnd = match next_phase {
+        .SlowStart => {
+            // Cap single-ACK burst growth to at most cwnd (prevents >2x jump on giant GRO ACK).
+            let step = min_u32(acked, cwnd)
+            let grown = cwnd64 + step.to_u64()
+            let cap = if ssthresh > cwnd { min_u32(ssthresh, MAX_CWND) } else { MAX_CWND }
+            clamp_u64_to_u32(grown, MIN_CWND, cap)
+        },
+        .CongAvoid => {
+            // Hybrid cubic / high-speed growth when RTT is clean; conservative Reno otherwise.
+            let inc_per_rtt: u32 = if st.last_max_cwnd > cwnd {
+                // Concave region: fast smooth approach back toward W_max.
+                let gap = st.last_max_cwnd - cwnd
+                let concave = max_u32(1, gap / 4)
+                min_u32(concave, max_u32(2, cwnd / 4))
+            } else if rtt_clean {
+                // Convex probing region: integer cubic/quadratic acceleration bounded by cwnd/8.
+                let k = min_u32(st.epoch_rounds, 32)
+                let accel = 1 + (k * k) / 16
+                let floor_inc = if is_lan { 2 } else { 1 }
+                let ceil_inc = max_u32(floor_inc, cwnd / 8)
+                clamp_u32(accel, floor_inc, ceil_inc)
+            } else {
+                // Mild RTT elevation (below throttle threshold): conservative +1/RTT.
+                1
+            }
+
+            let total_cnt = st.cwnd_cnt.to_u64() + acked.to_u64() * inc_per_rtt.to_u64()
+            let delta = total_cnt / cwnd64
+            let rem = total_cnt % cwnd64
+            st.cwnd_cnt = rem.to_u32()
+            clamp_u64_to_u32(cwnd64 + delta, MIN_CWND, MAX_CWND)
+        },
+        .RttThrottle => {
+            // RTT-gradient BDP tracking & gentle queue drain (never stalls, never slashes by 50%).
+            let target = if st.bdp_est >= MIN_CWND {
+                let bdp_target = (st.bdp_est.to_u64() * 9) / 8
+                clamp_u64_to_u32(bdp_target, MIN_CWND, MAX_CWND)
+            } else {
+                let fallback = (cwnd64 * 7) / 8
+                clamp_u64_to_u32(fallback, MIN_CWND, MAX_CWND)
+            }
+
+            if cwnd > target {
+                let raw_half = (cwnd / 2).to_u64()
+                let half_cwnd: u64 = if raw_half == 0 { 1 } else { raw_half }
+                let total = st.cwnd_cnt.to_u64() + acked.to_u64()
+                if total >= half_cwnd {
+                    let dec = total / half_cwnd
+                    let rem = total % half_cwnd
+                    st.cwnd_cnt = rem.to_u32()
+                    let reduced = if dec >= cwnd64 {
+                        target.to_u64()
+                    } else {
+                        cwnd64 - dec
+                    }
+                    let floored = if reduced < target.to_u64() { target.to_u64() } else { reduced }
+                    clamp_u64_to_u32(floored, MIN_CWND, MAX_CWND)
+                } else {
+                    st.cwnd_cnt = total.to_u32()
+                    cwnd
+                }
+            } else {
+                // At or below BDP target: hold steady while queue drains.
+                cwnd
+            }
+        },
+        .Recovery => {
+            // Post-loss conservative +1 MSS per RTT while stabilizing.
+            let total_cnt = st.cwnd_cnt.to_u64() + acked.to_u64()
+            let delta = total_cnt / cwnd64
+            let rem = total_cnt % cwnd64
+            st.cwnd_cnt = rem.to_u32()
+            clamp_u64_to_u32(cwnd64 + delta, MIN_CWND, MAX_CWND)
+        },
+    }
+
+    advance_round(mut st, ack, acked, cwnd)
+    new_cwnd
+}
+
+@export("blood_tcp_cong_avoid")
+pub fn blood_tcp_cong_avoid(
+    mut st: TcpBloodState,
+    ack: u32,
+    acked: u32,
+    snd_cwnd: u32,
+    ssthresh: u32,
+    in_flight: u32,
+    is_cwnd_limited: u32,
+) -> u32 {
+    tcp_cong_avoid(mut st, ack, acked, snd_cwnd, ssthresh, in_flight, is_cwnd_limited)
+}
+
+@overflow(wrap)
+pub fn tcp_ssthresh(mut st: TcpBloodState, snd_cwnd: u32) -> u32 {
+    let cwnd = clamp_u32(snd_cwnd, MIN_CWND, MAX_CWND)
+
+    // Save prior cwnd for spurious-loss undo.
+    st.prior_cwnd = cwnd
+
+    // Fast convergence: if cwnd dropped below prior W_max, lower W_max slightly to yield fairly.
+    if cwnd < st.last_max_cwnd {
+        let reduced = (cwnd.to_u64() * 7) / 8
+        st.last_max_cwnd = clamp_u64_to_u32(reduced, MIN_CWND, MAX_CWND)
+    } else {
+        st.last_max_cwnd = cwnd
+    }
+
+    if st.loss_count < U32_MAX {
+        st.loss_count = st.loss_count + 1
+    }
+
+    st.epoch_rounds = 0
+    st.cwnd_cnt = 0
+    st.round_acked = 0
+    st.phase = PHASE_RECOVERY
+
+    // Gentle 0.75x multiplicative backoff (vs Reno's 0.5x).
+    let next_ss = (cwnd.to_u64() * 3) / 4
+    clamp_u64_to_u32(next_ss, MIN_CWND, MAX_CWND)
+}
+
+@export("blood_tcp_ssthresh")
+pub fn blood_tcp_ssthresh(mut st: TcpBloodState, snd_cwnd: u32) -> u32 {
+    tcp_ssthresh(mut st, snd_cwnd)
+}
+
+pub fn tcp_undo_cwnd(st: TcpBloodState, snd_cwnd: u32) -> u32 {
+    let cwnd = clamp_u32(snd_cwnd, MIN_CWND, MAX_CWND)
+    let restored = max_u32(cwnd, st.prior_cwnd)
+    clamp_u32(restored, MIN_CWND, MAX_CWND)
+}
+
+@export("blood_tcp_undo_cwnd")
+pub fn blood_tcp_undo_cwnd(st: TcpBloodState, snd_cwnd: u32) -> u32 {
+    tcp_undo_cwnd(st, snd_cwnd)
+}
+
+// Root entry point calling EVERY @export so `blood build main --release --emit ir`
+// retains all exported symbols after tree-shaking.
+pub fn main() -> u8 {
+    let st = new_state()
+    blood_tcp_init(mut st)
+    blood_tcp_pkts_acked(mut st, 4, 12_000)
+    let cwnd1 = blood_tcp_cong_avoid(mut st, 1448, 4, 10, 64, 10, 1)
+    let ss = blood_tcp_ssthresh(mut st, cwnd1)
+    let undone = blood_tcp_undo_cwnd(st, ss)
+    (undone & 255).to_u8()
+}

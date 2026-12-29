@@ -1,0 +1,147 @@
+// Zero-heap unit tests for Blood "SmartZRAM" page classifier and pressure estimator.
+
+@budget(max_heap_allocs: 0)
+priv fn classify_zero_alloc(page: [u8]) -> u32 {
+    classify_page(page).to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pressure_zero_alloc(c: u64, s: u64, d: u64) -> u32 {
+    pressure_score(c, s, d)
+}
+
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z: u64 = x + 0x9E37_79B9_7F4A_7C15
+    let z1: u64 = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    let z2: u64 = (z1 ^ (z1 >> 27)) * 0x94D0_49BB_1331_11EB
+    z2 ^ (z2 >> 31)
+}
+
+test "zero and constant-fill pages classify as ZeroOrUniform (zero alloc)" {
+    let zero_page = [0u8; 4096]
+    assert classify_zero_alloc(zero_page) == 0
+
+    let fill_aa = [0xAAu8; 4096]
+    assert classify_zero_alloc(fill_aa) == 0
+
+    let fill_ff = [0xFFu8; 4096]
+    assert classify_zero_alloc(fill_ff) == 0
+}
+
+test "edge lengths 0, 1, 63, 511, 512, 4096 (zero alloc)" {
+    let buf = [0u8; 4096]
+    assert classify_zero_alloc(buf[0..0]) == 0
+    assert classify_zero_alloc(buf[0..1]) == 1
+    assert classify_zero_alloc(buf[0..63]) == 1
+    assert classify_zero_alloc(buf[0..511]) == 1
+    assert classify_zero_alloc(buf[0..512]) == 0
+    assert classify_zero_alloc(buf[0..4096]) == 0
+}
+
+test "ASCII text and JSON pages classify as Compressible (zero alloc)" {
+    let page = [0u8; 4096]
+    let sample = b"{\"service\":\"smart_zram\",\"status\":\"ok\",\"ratio\":0.42,\"device\":\"merlin\"}\n"
+    let i: u64 = 0
+    while i < 4096 {
+        page[i] = sample[i % sample.len()]
+        i += 1
+    }
+    assert classify_zero_alloc(page) == 1
+}
+
+test "structured binary and partial random+zeros pages classify as Compressible (zero alloc)" {
+    let page = [0u8; 4096]
+    let st: u64 = 0x1234_5678_9ABC_DEF0
+    // 75% high-entropy random + 25% zeros -> compresses to ~75% -> MUST NOT be rejected!
+    let i: u64 = 0
+    while i < 3072 {
+        st = splitmix64(st)
+        std.bytes.store_u64_le_slice(mut page, i, st)
+        i += 8
+    }
+    assert classify_zero_alloc(page) == 1
+
+    // 75% high-entropy random + 25% ASCII text -> MUST NOT be rejected!
+    let txt = b"android_zram_compressible_tail_region_for_smart_prefilter_check!"
+    let j: u64 = 0
+    while j < 1024 {
+        page[3072 + j] = txt[j % txt.len()]
+        j += 1
+    }
+    assert classify_zero_alloc(page) == 1
+}
+
+test "repeated random 512B/1024B/2048B blocks are never falsely rejected (zero alloc)" {
+    let page = [0u8; 4096]
+    let st: u64 = 0xCAFE_BABE_DEAD_BEEF
+    // 1024B random block repeated 4 times
+    let i: u64 = 0
+    while i < 1024 {
+        st = splitmix64(st)
+        std.bytes.store_u64_le_slice(mut page, i, st)
+        std.bytes.store_u64_le_slice(mut page, i + 1024, st)
+        std.bytes.store_u64_le_slice(mut page, i + 2048, st)
+        std.bytes.store_u64_le_slice(mut page, i + 3072, st)
+        i += 8
+    }
+    assert classify_zero_alloc(page) == 1
+
+    // 2048B random block repeated 2 times
+    let k: u64 = 0
+    while k < 2048 {
+        st = splitmix64(st)
+        std.bytes.store_u64_le_slice(mut page, k, st)
+        std.bytes.store_u64_le_slice(mut page, k + 2048, st)
+        k += 8
+    }
+    assert classify_zero_alloc(page) == 1
+}
+
+test "high-entropy pseudorandom pages classify as Incompressible (zero alloc)" {
+    let page = [0u8; 4096]
+    let st: u64 = 0x0123_4567_89AB_CDEF
+    let skipped: u64 = 0
+    let trial: u64 = 0
+    while trial < 64 {
+        let i: u64 = 0
+        while i < 4096 {
+            st = splitmix64(st)
+            std.bytes.store_u64_le_slice(mut page, i, st)
+            i += 8
+        }
+        if classify_zero_alloc(page) == 2 {
+            skipped += 1
+        }
+        trial += 1
+    }
+    // Expect >= 62 / 64 (~97%+) even on small sample
+    assert skipped >= 62
+}
+
+test "pressure score boundaries, monotonicity, and overflow safety (zero alloc)" {
+    // Idle
+    assert pressure_zero_alloc(0, 0, 0) == 0
+    // Healthy compressible swap-out
+    let p_healthy = pressure_zero_alloc(1000, 0, 0)
+    assert p_healthy == 10
+    // Mixed skips
+    let p_half_skip = pressure_zero_alloc(500, 500, 0)
+    assert p_half_skip > p_healthy
+    // All skips
+    let p_all_skip = pressure_zero_alloc(0, 1000, 0)
+    assert p_all_skip > p_half_skip
+    // Thrashing (heavy decompression refaults)
+    let p_thrash = pressure_zero_alloc(0, 100, 900)
+    assert p_thrash == 100
+    // Overflow safety at u64.MAX
+    let p_max = pressure_zero_alloc(std.u64.MAX, std.u64.MAX, std.u64.MAX)
+    assert p_max <= 100
+    assert p_max > 0
+}
+
+test "C-ABI exported symbols match pure-Blood helpers" {
+    let z = [0u8; 4096]
+    assert blood_smartzram_classify(z) == 0
+    assert blood_smartzram_pressure_score(100, 0, 0) == 10
+}

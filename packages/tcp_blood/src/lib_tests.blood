@@ -1,0 +1,382 @@
+// Unit & property tests for BloodCC (`tcp_blood`).
+// Verifies slow start, HyStart exit, cubic/high-speed congestion avoidance,
+// RTT inflation throttling, gentle 0.75x loss backoff, spurious-loss undo,
+// zero-stall loopback/LAN behavior, wrap/overflow edge cases, and 0 heap allocs
+// (enforced via `@budget(max_heap_allocs: 0)` test wrapper functions).
+
+@budget(max_heap_allocs: 0)
+fn check_init_resets() {
+    let st = TcpBloodState {
+        phase: 99,
+        min_rtt_us: 1234,
+        srtt_us: 5678,
+        curr_rtt_us: 999,
+        last_ack: 42,
+        round_acked: 7,
+        sample_cnt: 5,
+        cwnd_cnt: 3,
+        last_max_cwnd: 200,
+        prior_cwnd: 150,
+        epoch_rounds: 12,
+        bdp_est: 80,
+        rtt_inflate_streak: 4,
+        loss_count: 2,
+    }
+    tcp_init(mut st)
+    assert st.phase == PHASE_SLOW_START
+    assert st.min_rtt_us == 0
+    assert st.srtt_us == 0
+    assert st.curr_rtt_us == 0
+    assert st.last_ack == 0
+    assert st.round_acked == 0
+    assert st.sample_cnt == 0
+    assert st.cwnd_cnt == 0
+    assert st.last_max_cwnd == 0
+    assert st.prior_cwnd == 0
+    assert st.epoch_rounds == 0
+    assert st.bdp_est == 0
+    assert st.rtt_inflate_streak == 0
+    assert st.loss_count == 0
+}
+
+test "init resets all state fields cleanly" {
+    check_init_resets()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_slow_start_to_cong_avoid() {
+    let st = new_state()
+    tcp_init(mut st)
+    let cwnd: u32 = 10
+    let ssthresh: u32 = 64
+
+    tcp_pkts_acked(mut st, 4, 20_000)
+    cwnd = tcp_cong_avoid(mut st, 5792, 4, cwnd, ssthresh, cwnd, 1)
+    assert cwnd == 14
+    assert st.phase == PHASE_SLOW_START
+
+    // Jump to ssthresh cap cleanly without overshooting.
+    cwnd = tcp_cong_avoid(mut st, 50_000, 100, cwnd, ssthresh, cwnd, 1)
+    assert cwnd == 28 // capped at +cwnd (14 + 14) per single burst
+
+    cwnd = tcp_cong_avoid(mut st, 90_000, 100, cwnd, ssthresh, cwnd, 1)
+    assert cwnd == 56
+
+    cwnd = tcp_cong_avoid(mut st, 150_000, 100, cwnd, ssthresh, cwnd, 1)
+    assert cwnd == 64 // stops cleanly at ssthresh
+
+    // Next ACK at cwnd >= ssthresh transitions to CongAvoid.
+    cwnd = tcp_cong_avoid(mut st, 200_000, 64, cwnd, ssthresh, cwnd, 1)
+    assert st.phase == PHASE_CONG_AVOID
+    assert cwnd > 64
+}
+
+test "slow start grows exponentially up to ssthresh then enters cong_avoid" {
+    check_slow_start_to_cong_avoid()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_hystart_delay_exit() {
+    let st = new_state()
+    tcp_init(mut st)
+    let cwnd: u32 = 32
+    let ssthresh: u32 = 10_000
+
+    // Establish base RTT = 20ms (20_000 us).
+    tcp_pkts_acked(mut st, 2, 20_000)
+    assert st.min_rtt_us == 20_000
+
+    // Advance one round to reset curr_rtt_us cleanly.
+    cwnd = tcp_cong_avoid(mut st, 50_000, 32, cwnd, ssthresh, cwnd, 1)
+    assert st.phase == PHASE_SLOW_START
+    assert st.sample_cnt == 0
+    assert st.curr_rtt_us == 0
+
+    // Feed HYSTART_MIN_SAMPLES (8) elevated RTT samples in the new round: 28ms > 20ms + 4ms.
+    for i in 0..8 {
+        tcp_pkts_acked(mut st, 1, 28_000)
+    }
+    assert st.sample_cnt >= HYSTART_MIN_SAMPLES
+    assert st.curr_rtt_us == 28_000
+
+    // Next cong_avoid triggers HyStart exit into CongAvoid before hitting ssthresh.
+    let next_cwnd = tcp_cong_avoid(mut st, 60_000, 2, cwnd, ssthresh, cwnd, 1)
+    assert st.phase == PHASE_CONG_AVOID
+    assert next_cwnd >= cwnd
+    assert st.last_max_cwnd == cwnd
+}
+
+test "hystart exits slow start early on RTT delay increase" {
+    check_hystart_delay_exit()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_cubic_high_speed_growth() {
+    let st = new_state()
+    tcp_init(mut st)
+    let cwnd: u32 = 100
+    let ssthresh: u32 = 50
+    let ack: u32 = 1000
+
+    // Enter CongAvoid and run 16 clean RTT rounds (20ms steady RTT).
+    for r in 0..16 {
+        tcp_pkts_acked(mut st, cwnd, 20_000)
+        ack = ack + cwnd * 1448
+        cwnd = tcp_cong_avoid(mut st, ack, cwnd, cwnd, ssthresh, cwnd, 1)
+    }
+
+    assert st.phase == PHASE_CONG_AVOID
+    // Standard Reno would grow by at most +16 (to 116); cubic/high-speed must exceed Reno.
+    assert cwnd > 130
+}
+
+test "cong_avoid achieves cubic high-speed acceleration on clean RTT" {
+    check_cubic_high_speed_growth()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_rtt_inflation_throttle() {
+    let st = new_state()
+    tcp_init(mut st)
+    let cwnd: u32 = 80
+    let ssthresh: u32 = 50
+    let ack: u32 = 1000
+
+    // Establish clean baseline RTT = 20ms and BDP ~ 60.
+    for r in 0..4 {
+        tcp_pkts_acked(mut st, 20, 20_000)
+        ack = ack + 20_000
+        cwnd = tcp_cong_avoid(mut st, ack, 20, cwnd, ssthresh, 60, 1)
+    }
+    assert st.phase == PHASE_CONG_AVOID
+    assert st.bdp_est >= 55 && st.bdp_est <= 65
+
+    // Inject sustained queueing delay: 40ms (> 1.25 * 20ms + 2ms = 27ms).
+    for i in 0..20 {
+        tcp_pkts_acked(mut st, 4, 40_000)
+    }
+    assert st.rtt_inflate_streak >= INFLATE_STREAK_ENTER
+
+    // Now cong_avoid must transition to RttThrottle and gently reduce cwnd toward ~1.125*BDP.
+    let before_throttle = cwnd
+    for i in 0..6 {
+        ack = ack + 40_000
+        cwnd = tcp_cong_avoid(mut st, ack, 40, cwnd, ssthresh, cwnd, 1)
+    }
+    assert st.phase == PHASE_RTT_THROTTLE
+    assert cwnd < before_throttle
+    assert cwnd >= 60 // Never collapses harshly below BDP.
+
+    // Once RTT returns to clean 20ms, exit RttThrottle cleanly back to CongAvoid.
+    tcp_pkts_acked(mut st, 10, 20_000)
+    assert st.rtt_inflate_streak == 0
+    ack = ack + 10_000
+    cwnd = tcp_cong_avoid(mut st, ack, 10, cwnd, ssthresh, cwnd, 1)
+    assert st.phase == PHASE_CONG_AVOID
+}
+
+test "rtt inflation enters RttThrottle, drains toward BDP, and recovers when clean" {
+    check_rtt_inflation_throttle()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_loss_backoff_and_undo() {
+    let st = new_state()
+    tcp_init(mut st)
+
+    // First loss at cwnd = 100 -> 0.75x = 75 (not Reno's 50).
+    let ss1 = tcp_ssthresh(mut st, 100)
+    assert ss1 == 75
+    assert st.phase == PHASE_RECOVERY
+    assert st.prior_cwnd == 100
+    assert st.last_max_cwnd == 100
+    assert st.loss_count == 1
+
+    // Spurious loss undo restores full prior cwnd = 100.
+    let undone = tcp_undo_cwnd(st, 75)
+    assert undone == 100
+
+    // If current cwnd already exceeded prior_cwnd, undo never shrinks it.
+    let undone2 = tcp_undo_cwnd(st, 120)
+    assert undone2 == 120
+
+    // Second loss at cwnd = 80 (< last_max_cwnd 100) triggers fast convergence.
+    let ss2 = tcp_ssthresh(mut st, 80)
+    assert ss2 == 60
+    assert st.last_max_cwnd == 70 // 80 * 7 / 8
+    assert st.loss_count == 2
+
+    // After 2 clean recovery rounds, returns to CongAvoid and ramps back cleanly.
+    let cwnd: u32 = ss2
+    tcp_pkts_acked(mut st, 10, 15_000)
+    cwnd = tcp_cong_avoid(mut st, 100_000, cwnd, cwnd, ss2, cwnd, 1)
+    cwnd = tcp_cong_avoid(mut st, 200_000, cwnd, cwnd, ss2, cwnd, 1)
+    assert st.epoch_rounds >= 2
+    cwnd = tcp_cong_avoid(mut st, 300_000, cwnd, cwnd, ss2, cwnd, 1)
+    assert st.phase == PHASE_CONG_AVOID
+    assert cwnd > ss2
+}
+
+test "gentle 0.75x loss backoff, fast convergence, and undo_cwnd" {
+    check_loss_backoff_and_undo()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_loopback_lan_zero_stall() {
+    let st = new_state()
+    tcp_init(mut st)
+    let cwnd: u32 = 32
+    let ssthresh: u32 = 10_000
+
+    // Loopback base RTT = 50 us, followed by OS scheduling jitter spikes to 2000 us.
+    tcp_pkts_acked(mut st, 8, 50)
+    assert st.min_rtt_us == 50
+
+    for i in 0..20 {
+        tcp_pkts_acked(mut st, 4, 2_000)
+    }
+    // Must NEVER trigger RTT inflation throttling on loopback/LAN.
+    assert st.rtt_inflate_streak == 0
+
+    // Must keep growing fast in slow start without false HyStart exit.
+    cwnd = tcp_cong_avoid(mut st, 50_000, 32, cwnd, ssthresh, cwnd, 1)
+    assert st.phase == PHASE_SLOW_START
+    assert cwnd == 64
+
+    // Even in CongAvoid, loopback stays clean and never enters RttThrottle.
+    let ca_cwnd = tcp_cong_avoid(mut st, 100_000, 64, 64, 32, 64, 1)
+    assert st.phase == PHASE_CONG_AVOID
+    assert ca_cwnd > 64
+}
+
+test "zero-stall loopback and LAN fast path ignores scheduling jitter" {
+    check_loopback_lan_zero_stall()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_app_limited_no_inflation() {
+    let st = new_state()
+    tcp_init(mut st)
+    tcp_pkts_acked(mut st, 4, 10_000)
+    let cwnd = tcp_cong_avoid(mut st, 5000, 10, 40, 100, 12, 0)
+    assert cwnd == 40
+    assert st.bdp_est == 12
+}
+
+test "app-limited intervals do not inflate cwnd" {
+    check_app_limited_no_inflation()
+}
+
+@budget(max_heap_allocs: 0)
+fn check_edge_cases_and_wrap() {
+    let st = new_state()
+    tcp_init(mut st)
+
+    // Negative and zero RTT are safely ignored.
+    tcp_pkts_acked(mut st, 10, -1)
+    tcp_pkts_acked(mut st, 10, -2_147_483_648)
+    tcp_pkts_acked(mut st, 10, 0)
+    assert st.min_rtt_us == 0
+    assert st.srtt_us == 0
+
+    // Extreme positive RTT clamps cleanly without overflow.
+    tcp_pkts_acked(mut st, std.u32.MAX, 2_147_483_647)
+    assert st.min_rtt_us == MAX_RTT_US
+    assert st.srtt_us == MAX_RTT_US
+
+    // Zero cwnd, zero acked, u32::MAX inputs, and wrapping ack sequence numbers.
+    let c0 = tcp_cong_avoid(mut st, std.u32.MAX, 0, 0, 0, 0, 1)
+    assert c0 == MIN_CWND
+
+    let c1 = tcp_cong_avoid(mut st, std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX, 1)
+    assert c1 >= MIN_CWND && c1 <= MAX_CWND
+
+    // Sequence number wrap across u32::MAX -> 100.
+    let c2 = tcp_cong_avoid(mut st, 100, 10, c1, 100, 50, 1)
+    assert c2 >= MIN_CWND && c2 <= MAX_CWND
+
+    // ssthresh on 0 and u32::MAX.
+    let ss0 = tcp_ssthresh(mut st, 0)
+    assert ss0 == MIN_CWND
+
+    let ss_max = tcp_ssthresh(mut st, std.u32.MAX)
+    assert ss_max == (MAX_CWND.to_u64() * 3 / 4).to_u32()
+
+    // undo_cwnd on 0 and u32::MAX.
+    let u0 = tcp_undo_cwnd(st, 0)
+    assert u0 >= MIN_CWND && u0 <= MAX_CWND
+    let u_max = tcp_undo_cwnd(st, std.u32.MAX)
+    assert u_max == MAX_CWND
+}
+
+test "edge cases: zero, negative rtt, u32::MAX wraparound, and clamps" {
+    check_edge_cases_and_wrap()
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+fn run_property_step(mut st: TcpBloodState, op: u64, p1: u64, p2: u64, p3: u64, mut cwnd: u32, mut ssthresh: u32, mut ack: u32) {
+    if op == 0 {
+        let rtt: i32 = match p1 {
+            0 => -1,
+            1 => 0,
+            2 => 100,
+            3 => 15_000,
+            4 => 45_000,
+            _ => 500_000,
+        }
+        tcp_pkts_acked(mut st, p2.to_u32(), rtt)
+    } else if op == 1 || op == 2 {
+        let acked = p1.to_u32()
+        let limited = p2.to_u32()
+        let in_flight = p3.to_u32()
+        ack = ack + (acked * 1448)
+        cwnd = tcp_cong_avoid(mut st, ack, acked, cwnd, ssthresh, in_flight, limited)
+        assert cwnd >= MIN_CWND
+        assert cwnd <= MAX_CWND
+        assert st.phase <= PHASE_RECOVERY
+    } else if op == 3 {
+        let prev = cwnd
+        ssthresh = tcp_ssthresh(mut st, cwnd)
+        assert ssthresh >= MIN_CWND
+        assert ssthresh <= MAX_CWND
+        let bound = if prev > MIN_CWND { prev } else { MIN_CWND }
+        assert ssthresh <= bound
+        assert st.phase == PHASE_RECOVERY
+        cwnd = ssthresh
+    } else {
+        let before = cwnd
+        cwnd = tcp_undo_cwnd(st, cwnd)
+        assert cwnd >= before
+        assert cwnd >= MIN_CWND
+        assert cwnd <= MAX_CWND
+    }
+}
+
+test "property: arbitrary event sequences preserve invariants and zero-alloc" (seed: u64, mut t: std.Tape) {
+    let st = new_state()
+    tcp_init(mut st)
+    let cwnd: u32 = 10
+    let ssthresh: u32 = 64
+    let ack: u32 = 0
+
+    for step in 0..40 {
+        let op = t.pick(5)
+        let p1 = if op == 0 { t.pick(6) } else { t.pick(128) }
+        let p2 = if op == 0 { t.pick(64) } else { t.pick(2) }
+        let p3 = t.pick(256)
+        run_property_step(mut st, op, p1, p2, p3, mut cwnd, mut ssthresh, mut ack)
+    }
+}
+
+test "exported FFI entrypoints delegate accurately" {
+    let st = new_state()
+    blood_tcp_init(mut st)
+    blood_tcp_pkts_acked(mut st, 4, 10_000)
+    let c1 = blood_tcp_cong_avoid(mut st, 1448, 4, 10, 64, 10, 1)
+    assert c1 == 14
+    let ss = blood_tcp_ssthresh(mut st, 40)
+    assert ss == 30
+    let undone = blood_tcp_undo_cwnd(st, ss)
+    assert undone == 40
+}

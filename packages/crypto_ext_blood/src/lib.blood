@@ -1,0 +1,836 @@
+// Freestanding AArch64 Linux 4.19 kernel crypto & hashing module in Blood:
+//   1. XXHash64 (exact Cyan4973 / Linux `lib/xxhash.c` spec, 4-accumulator 32B stripe loop)
+//   2. ChaCha20 (exact RFC 8439, 20 rounds, register-resident 16x u32 state)
+//   3. BLAKE2s-256 (exact RFC 7693, pure 32-bit GPR ARX, unrolled 10 rounds)
+//
+// Zero heap allocations, zero FP/NEON, zero TLS (`tpidr_el0`), zero x18, zero libc.
+// All C-ABI exports use `@c_fn(..., signal_safe: true)` and `@overflow(wrap)`.
+
+priv const MAX_I32: u64 = 0x7FFF_FFFF
+
+// ============================================================================
+// Common bitwise & little-endian helpers (always inlined; zero external calls)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn rotl64(x: u64, r: u64) -> u64 {
+    (x << r) | (x >> (64 - r))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rotl32(x: u32, r: u32) -> u32 {
+    (x << r) | (x >> (32 - r))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rotr32(x: u32, r: u32) -> u32 {
+    (x >> r) | (x << (32 - r))
+}
+
+// ============================================================================
+// 1. XXHash64 (exact Linux `lib/xxhash.c` `xxh64()` spec)
+// ============================================================================
+
+priv const XXH_PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87
+priv const XXH_PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F
+priv const XXH_PRIME64_3: u64 = 0x1656_67B1_9E37_79F9
+priv const XXH_PRIME64_4: u64 = 0x85EB_CA77_C2B2_AE63
+priv const XXH_PRIME64_5: u64 = 0x27D4_EB2F_1656_67C5
+
+@inline(always)
+@overflow(wrap)
+priv fn xxh64_round(acc: u64, input: u64) -> u64 {
+    let a = acc + input * XXH_PRIME64_2
+    rotl64(a, 31) * XXH_PRIME64_1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn xxh64_merge_round(acc: u64, val: u64) -> u64 {
+    let v = xxh64_round(0, val)
+    let a = acc ^ v
+    a * XXH_PRIME64_1 + XXH_PRIME64_4
+}
+
+/// Pure-Blood XXHash64 matching Linux kernel `lib/xxhash.c` `xxh64()`.
+/// Uses 4 independent `u64` accumulators over 32-byte stripes with unaligned
+/// 64-bit loads (`std.bytes.load_u64_le`, eliding all inner-loop bounds checks).
+@overflow(wrap)
+pub fn xxh64(data: [u8], seed: u64) -> u64 {
+    let len: u64 = data.len()
+    let p: u64 = 0
+    let h64: u64 = 0
+
+    if len >= 32 {
+        let v1: u64 = seed + XXH_PRIME64_1 + XXH_PRIME64_2
+        let v2: u64 = seed + XXH_PRIME64_2
+        let v3: u64 = seed
+        let v4: u64 = seed - XXH_PRIME64_1
+
+        while p + 32 <= len {
+            let k1 = std.bytes.load_u64_le(data, p)
+            let k2 = std.bytes.load_u64_le(data, p + 8)
+            let k3 = std.bytes.load_u64_le(data, p + 16)
+            let k4 = std.bytes.load_u64_le(data, p + 24)
+            v1 = xxh64_round(v1, k1)
+            v2 = xxh64_round(v2, k2)
+            v3 = xxh64_round(v3, k3)
+            v4 = xxh64_round(v4, k4)
+            p += 32
+        }
+
+        h64 = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18)
+        h64 = xxh64_merge_round(h64, v1)
+        h64 = xxh64_merge_round(h64, v2)
+        h64 = xxh64_merge_round(h64, v3)
+        h64 = xxh64_merge_round(h64, v4)
+    } else {
+        h64 = seed + XXH_PRIME64_5
+    }
+
+    h64 += len
+
+    while p + 8 <= len {
+        let k1 = xxh64_round(0, std.bytes.load_u64_le(data, p))
+        h64 ^= k1
+        h64 = rotl64(h64, 27) * XXH_PRIME64_1 + XXH_PRIME64_4
+        p += 8
+    }
+
+    if p + 4 <= len {
+        h64 ^= std.bytes.load_u32_le(data, p).to_u64() * XXH_PRIME64_1
+        h64 = rotl64(h64, 23) * XXH_PRIME64_2 + XXH_PRIME64_3
+        p += 4
+    }
+
+    while p < len {
+        h64 ^= data[p].to_u64() * XXH_PRIME64_5
+        h64 = rotl64(h64, 11) * XXH_PRIME64_1
+        p += 1
+    }
+
+    // Final avalanche
+    h64 ^= h64 >> 33
+    h64 *= XXH_PRIME64_2
+    h64 ^= h64 >> 29
+    h64 *= XXH_PRIME64_3
+    h64 ^= h64 >> 32
+    h64
+}
+
+@c_fn("blood_xxh64", signal_safe: true)
+pub fn blood_xxh64(data: [u8], seed: u64) -> u64 {
+    xxh64(data, seed)
+}
+
+// ============================================================================
+// 2. ChaCha20 (RFC 8439, 20 rounds, register-resident 16x u32 state)
+// ============================================================================
+
+priv const CHACHA_C0: u32 = 0x6170_7865
+priv const CHACHA_C1: u32 = 0x3320_646E
+priv const CHACHA_C2: u32 = 0x7962_2D32
+priv const CHACHA_C3: u32 = 0x6B20_6574
+
+@derive(Copy)
+priv struct ChaChaState {
+    priv x0: u32
+    priv x1: u32
+    priv x2: u32
+    priv x3: u32
+    priv x4: u32
+    priv x5: u32
+    priv x6: u32
+    priv x7: u32
+    priv x8: u32
+    priv x9: u32
+    priv x10: u32
+    priv x11: u32
+    priv x12: u32
+    priv x13: u32
+    priv x14: u32
+    priv x15: u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn chacha_double_round(mut s: ChaChaState) {
+    // Column 0: (0, 4, 8, 12)
+    s.x0 += s.x4
+    s.x12 = rotl32(s.x12 ^ s.x0, 16)
+    s.x8 += s.x12
+    s.x4 = rotl32(s.x4 ^ s.x8, 12)
+    s.x0 += s.x4
+    s.x12 = rotl32(s.x12 ^ s.x0, 8)
+    s.x8 += s.x12
+    s.x4 = rotl32(s.x4 ^ s.x8, 7)
+
+    // Column 1: (1, 5, 9, 13)
+    s.x1 += s.x5
+    s.x13 = rotl32(s.x13 ^ s.x1, 16)
+    s.x9 += s.x13
+    s.x5 = rotl32(s.x5 ^ s.x9, 12)
+    s.x1 += s.x5
+    s.x13 = rotl32(s.x13 ^ s.x1, 8)
+    s.x9 += s.x13
+    s.x5 = rotl32(s.x5 ^ s.x9, 7)
+
+    // Column 2: (2, 6, 10, 14)
+    s.x2 += s.x6
+    s.x14 = rotl32(s.x14 ^ s.x2, 16)
+    s.x10 += s.x14
+    s.x6 = rotl32(s.x6 ^ s.x10, 12)
+    s.x2 += s.x6
+    s.x14 = rotl32(s.x14 ^ s.x2, 8)
+    s.x10 += s.x14
+    s.x6 = rotl32(s.x6 ^ s.x10, 7)
+
+    // Column 3: (3, 7, 11, 15)
+    s.x3 += s.x7
+    s.x15 = rotl32(s.x15 ^ s.x3, 16)
+    s.x11 += s.x15
+    s.x7 = rotl32(s.x7 ^ s.x11, 12)
+    s.x3 += s.x7
+    s.x15 = rotl32(s.x15 ^ s.x3, 8)
+    s.x11 += s.x15
+    s.x7 = rotl32(s.x7 ^ s.x11, 7)
+
+    // Diagonal 0: (0, 5, 10, 15)
+    s.x0 += s.x5
+    s.x15 = rotl32(s.x15 ^ s.x0, 16)
+    s.x10 += s.x15
+    s.x5 = rotl32(s.x5 ^ s.x10, 12)
+    s.x0 += s.x5
+    s.x15 = rotl32(s.x15 ^ s.x0, 8)
+    s.x10 += s.x15
+    s.x5 = rotl32(s.x5 ^ s.x10, 7)
+
+    // Diagonal 1: (1, 6, 11, 12)
+    s.x1 += s.x6
+    s.x12 = rotl32(s.x12 ^ s.x1, 16)
+    s.x11 += s.x12
+    s.x6 = rotl32(s.x6 ^ s.x11, 12)
+    s.x1 += s.x6
+    s.x12 = rotl32(s.x12 ^ s.x1, 8)
+    s.x11 += s.x12
+    s.x6 = rotl32(s.x6 ^ s.x11, 7)
+
+    // Diagonal 2: (2, 7, 8, 13)
+    s.x2 += s.x7
+    s.x13 = rotl32(s.x13 ^ s.x2, 16)
+    s.x8 += s.x13
+    s.x7 = rotl32(s.x7 ^ s.x8, 12)
+    s.x2 += s.x7
+    s.x13 = rotl32(s.x13 ^ s.x2, 8)
+    s.x8 += s.x13
+    s.x7 = rotl32(s.x7 ^ s.x8, 7)
+
+    // Diagonal 3: (3, 4, 9, 14)
+    s.x3 += s.x4
+    s.x14 = rotl32(s.x14 ^ s.x3, 16)
+    s.x9 += s.x14
+    s.x4 = rotl32(s.x4 ^ s.x9, 12)
+    s.x3 += s.x4
+    s.x14 = rotl32(s.x14 ^ s.x3, 8)
+    s.x9 += s.x14
+    s.x4 = rotl32(s.x4 ^ s.x9, 7)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn chacha20_core(
+    s0: u32, s1: u32, s2: u32, s3: u32,
+    s4: u32, s5: u32, s6: u32, s7: u32,
+    s8: u32, s9: u32, s10: u32, s11: u32,
+    s12: u32, s13: u32, s14: u32, s15: u32,
+) -> ChaChaState {
+    let w = ChaChaState {
+        x0: s0, x1: s1, x2: s2, x3: s3,
+        x4: s4, x5: s5, x6: s6, x7: s7,
+        x8: s8, x9: s9, x10: s10, x11: s11,
+        x12: s12, x13: s13, x14: s14, x15: s15,
+    }
+    let r: u32 = 0
+    while r < 10 {
+        chacha_double_round(mut w)
+        r += 1
+    }
+    w.x0 += s0
+    w.x1 += s1
+    w.x2 += s2
+    w.x3 += s3
+    w.x4 += s4
+    w.x5 += s5
+    w.x6 += s6
+    w.x7 += s7
+    w.x8 += s8
+    w.x9 += s9
+    w.x10 += s10
+    w.x11 += s11
+    w.x12 += s12
+    w.x13 += s13
+    w.x14 += s14
+    w.x15 += s15
+    w
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_u64(lo: u32, hi: u32) -> u64 {
+    lo.to_u64() | (hi.to_u64() << 32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_u64_le(mut dst: [u8], off: u64, v: u64) {
+    std.bytes.store_u64_le_slice(mut dst, off, v)
+}
+
+/// Single 64-byte ChaCha20 block from 16-word `state` (directly usable by
+/// Linux `chacha_block_generic` / `/dev/urandom`). Returns 0 on success, -1 on invalid args.
+@overflow(wrap)
+pub fn chacha20_block(state: [u32], mut out: [u8]) -> i32 {
+    if state.len() < 16 || out.len() < 64 {
+        return -1
+    }
+    let w = ChaChaState {
+        x0: state[0], x1: state[1], x2: state[2], x3: state[3],
+        x4: state[4], x5: state[5], x6: state[6], x7: state[7],
+        x8: state[8], x9: state[9], x10: state[10], x11: state[11],
+        x12: state[12], x13: state[13], x14: state[14], x15: state[15],
+    }
+    let r: u32 = 0
+    while r < 10 {
+        chacha_double_round(mut w)
+        r += 1
+    }
+    store_u64_le(mut out, 0, pack_u64(w.x0 + state[0], w.x1 + state[1]))
+    store_u64_le(mut out, 8, pack_u64(w.x2 + state[2], w.x3 + state[3]))
+    store_u64_le(mut out, 16, pack_u64(w.x4 + state[4], w.x5 + state[5]))
+    store_u64_le(mut out, 24, pack_u64(w.x6 + state[6], w.x7 + state[7]))
+    store_u64_le(mut out, 32, pack_u64(w.x8 + state[8], w.x9 + state[9]))
+    store_u64_le(mut out, 40, pack_u64(w.x10 + state[10], w.x11 + state[11]))
+    store_u64_le(mut out, 48, pack_u64(w.x12 + state[12], w.x13 + state[13]))
+    store_u64_le(mut out, 56, pack_u64(w.x14 + state[14], w.x15 + state[15]))
+    0
+}
+
+@c_fn("blood_chacha20_block", signal_safe: true)
+pub fn blood_chacha20_block(state: [u32], mut out: [u8]) -> i32 {
+    chacha20_block(state, mut out)
+}
+
+/// Out-of-place RFC 8439 ChaCha20 XOR stream cipher.
+/// Returns bytes processed (`src.len()`) on success, or `-1` on invalid arguments.
+@overflow(wrap)
+pub fn chacha20_xor(
+    key: [u32], nonce: [u32], counter: u32, src: [u8], mut dst: [u8],
+) -> i32 {
+    if key.len() < 8 || nonce.len() < 3 {
+        return -1
+    }
+    let len: u64 = src.len()
+    if dst.len() < len || len > MAX_I32 {
+        return -1
+    }
+    let k0 = key[0]
+    let k1 = key[1]
+    let k2 = key[2]
+    let k3 = key[3]
+    let k4 = key[4]
+    let k5 = key[5]
+    let k6 = key[6]
+    let k7 = key[7]
+    let n0 = nonce[0]
+    let n1 = nonce[1]
+    let n2 = nonce[2]
+    let ctr: u32 = counter
+
+    let off: u64 = 0
+    while off + 64 <= len {
+        let w = chacha20_core(
+            CHACHA_C0, CHACHA_C1, CHACHA_C2, CHACHA_C3,
+            k0, k1, k2, k3,
+            k4, k5, k6, k7,
+            ctr, n0, n1, n2,
+        )
+        ctr += 1
+
+        let s0 = std.bytes.load_u64_le(src, off) ^ pack_u64(w.x0, w.x1)
+        let s1 = std.bytes.load_u64_le(src, off + 8) ^ pack_u64(w.x2, w.x3)
+        let s2 = std.bytes.load_u64_le(src, off + 16) ^ pack_u64(w.x4, w.x5)
+        let s3 = std.bytes.load_u64_le(src, off + 24) ^ pack_u64(w.x6, w.x7)
+        let s4 = std.bytes.load_u64_le(src, off + 32) ^ pack_u64(w.x8, w.x9)
+        let s5 = std.bytes.load_u64_le(src, off + 40) ^ pack_u64(w.x10, w.x11)
+        let s6 = std.bytes.load_u64_le(src, off + 48) ^ pack_u64(w.x12, w.x13)
+        let s7 = std.bytes.load_u64_le(src, off + 56) ^ pack_u64(w.x14, w.x15)
+
+        store_u64_le(mut dst, off, s0)
+        store_u64_le(mut dst, off + 8, s1)
+        store_u64_le(mut dst, off + 16, s2)
+        store_u64_le(mut dst, off + 24, s3)
+        store_u64_le(mut dst, off + 32, s4)
+        store_u64_le(mut dst, off + 40, s5)
+        store_u64_le(mut dst, off + 48, s6)
+        store_u64_le(mut dst, off + 56, s7)
+        off += 64
+    }
+
+    if off < len {
+        let w = chacha20_core(
+            CHACHA_C0, CHACHA_C1, CHACHA_C2, CHACHA_C3,
+            k0, k1, k2, k3,
+            k4, k5, k6, k7,
+            ctr, n0, n1, n2,
+        )
+        let ks = [0u8; 64]
+        store_u64_le(mut ks, 0, pack_u64(w.x0, w.x1))
+        store_u64_le(mut ks, 8, pack_u64(w.x2, w.x3))
+        store_u64_le(mut ks, 16, pack_u64(w.x4, w.x5))
+        store_u64_le(mut ks, 24, pack_u64(w.x6, w.x7))
+        store_u64_le(mut ks, 32, pack_u64(w.x8, w.x9))
+        store_u64_le(mut ks, 40, pack_u64(w.x10, w.x11))
+        store_u64_le(mut ks, 48, pack_u64(w.x12, w.x13))
+        store_u64_le(mut ks, 56, pack_u64(w.x14, w.x15))
+
+        let rem: u64 = len - off
+        let i: u64 = 0
+        while i < rem {
+            dst[off + i] = src[off + i] ^ ks[i]
+            i += 1
+        }
+    }
+
+    len.to_i32()
+}
+
+@c_fn("blood_chacha20_xor", signal_safe: true)
+pub fn blood_chacha20_xor(
+    key: [u32], nonce: [u32], counter: u32, src: [u8], mut dst: [u8],
+) -> i32 {
+    chacha20_xor(key, nonce, counter, src, mut dst)
+}
+
+/// In-place RFC 8439 ChaCha20 XOR stream cipher (single mutable buffer,
+/// alias-free under Blood's `@c_fn` disjoint-slice ABI).
+@overflow(wrap)
+pub fn chacha20_xor_inplace(
+    key: [u32], nonce: [u32], counter: u32, mut buf: [u8],
+) -> i32 {
+    if key.len() < 8 || nonce.len() < 3 {
+        return -1
+    }
+    let len: u64 = buf.len()
+    if len > MAX_I32 {
+        return -1
+    }
+    let k0 = key[0]
+    let k1 = key[1]
+    let k2 = key[2]
+    let k3 = key[3]
+    let k4 = key[4]
+    let k5 = key[5]
+    let k6 = key[6]
+    let k7 = key[7]
+    let n0 = nonce[0]
+    let n1 = nonce[1]
+    let n2 = nonce[2]
+    let ctr: u32 = counter
+
+    let off: u64 = 0
+    while off + 64 <= len {
+        let w = chacha20_core(
+            CHACHA_C0, CHACHA_C1, CHACHA_C2, CHACHA_C3,
+            k0, k1, k2, k3,
+            k4, k5, k6, k7,
+            ctr, n0, n1, n2,
+        )
+        ctr += 1
+
+        let s0 = std.bytes.load_u64_le(buf, off) ^ pack_u64(w.x0, w.x1)
+        let s1 = std.bytes.load_u64_le(buf, off + 8) ^ pack_u64(w.x2, w.x3)
+        let s2 = std.bytes.load_u64_le(buf, off + 16) ^ pack_u64(w.x4, w.x5)
+        let s3 = std.bytes.load_u64_le(buf, off + 24) ^ pack_u64(w.x6, w.x7)
+        let s4 = std.bytes.load_u64_le(buf, off + 32) ^ pack_u64(w.x8, w.x9)
+        let s5 = std.bytes.load_u64_le(buf, off + 40) ^ pack_u64(w.x10, w.x11)
+        let s6 = std.bytes.load_u64_le(buf, off + 48) ^ pack_u64(w.x12, w.x13)
+        let s7 = std.bytes.load_u64_le(buf, off + 56) ^ pack_u64(w.x14, w.x15)
+
+        store_u64_le(mut buf, off, s0)
+        store_u64_le(mut buf, off + 8, s1)
+        store_u64_le(mut buf, off + 16, s2)
+        store_u64_le(mut buf, off + 24, s3)
+        store_u64_le(mut buf, off + 32, s4)
+        store_u64_le(mut buf, off + 40, s5)
+        store_u64_le(mut buf, off + 48, s6)
+        store_u64_le(mut buf, off + 56, s7)
+        off += 64
+    }
+
+    if off < len {
+        let w = chacha20_core(
+            CHACHA_C0, CHACHA_C1, CHACHA_C2, CHACHA_C3,
+            k0, k1, k2, k3,
+            k4, k5, k6, k7,
+            ctr, n0, n1, n2,
+        )
+        let ks = [0u8; 64]
+        store_u64_le(mut ks, 0, pack_u64(w.x0, w.x1))
+        store_u64_le(mut ks, 8, pack_u64(w.x2, w.x3))
+        store_u64_le(mut ks, 16, pack_u64(w.x4, w.x5))
+        store_u64_le(mut ks, 24, pack_u64(w.x6, w.x7))
+        store_u64_le(mut ks, 32, pack_u64(w.x8, w.x9))
+        store_u64_le(mut ks, 40, pack_u64(w.x10, w.x11))
+        store_u64_le(mut ks, 48, pack_u64(w.x12, w.x13))
+        store_u64_le(mut ks, 56, pack_u64(w.x14, w.x15))
+
+        let rem: u64 = len - off
+        let i: u64 = 0
+        while i < rem {
+            buf[off + i] = buf[off + i] ^ ks[i]
+            i += 1
+        }
+    }
+
+    len.to_i32()
+}
+
+@c_fn("blood_chacha20_xor_inplace", signal_safe: true)
+pub fn blood_chacha20_xor_inplace(
+    key: [u32], nonce: [u32], counter: u32, mut buf: [u8],
+) -> i32 {
+    chacha20_xor_inplace(key, nonce, counter, mut buf)
+}
+
+// ============================================================================
+// 3. BLAKE2s-256 (RFC 7693, pure 32-bit GPR ARX, unrolled 10 rounds)
+// ============================================================================
+
+priv const B2S_IV0: u32 = 0x6A09_E667
+priv const B2S_IV1: u32 = 0xBB67_AE85
+priv const B2S_IV2: u32 = 0x3C6E_F372
+priv const B2S_IV3: u32 = 0xA54F_F53A
+priv const B2S_IV4: u32 = 0x510E_527F
+priv const B2S_IV5: u32 = 0x9B05_688C
+priv const B2S_IV6: u32 = 0x1F83_D9AB
+priv const B2S_IV7: u32 = 0x5BE0_CD19
+
+@derive(Copy)
+priv struct Blake2sState {
+    priv h0: u32
+    priv h1: u32
+    priv h2: u32
+    priv h3: u32
+    priv h4: u32
+    priv h5: u32
+    priv h6: u32
+    priv h7: u32
+}
+
+@derive(Copy)
+priv struct Blake2sWork {
+    priv v0: u32
+    priv v1: u32
+    priv v2: u32
+    priv v3: u32
+    priv v4: u32
+    priv v5: u32
+    priv v6: u32
+    priv v7: u32
+    priv v8: u32
+    priv v9: u32
+    priv v10: u32
+    priv v11: u32
+    priv v12: u32
+    priv v13: u32
+    priv v14: u32
+    priv v15: u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn b2s_round(
+    mut v: Blake2sWork,
+    m0: u32, m1: u32, m2: u32, m3: u32,
+    m4: u32, m5: u32, m6: u32, m7: u32,
+    m8: u32, m9: u32, m10: u32, m11: u32,
+    m12: u32, m13: u32, m14: u32, m15: u32,
+) {
+    // G(v0, v4, v8, v12, m0, m1)
+    v.v0 = v.v0 + v.v4 + m0
+    v.v12 = rotr32(v.v12 ^ v.v0, 16)
+    v.v8 = v.v8 + v.v12
+    v.v4 = rotr32(v.v4 ^ v.v8, 12)
+    v.v0 = v.v0 + v.v4 + m1
+    v.v12 = rotr32(v.v12 ^ v.v0, 8)
+    v.v8 = v.v8 + v.v12
+    v.v4 = rotr32(v.v4 ^ v.v8, 7)
+
+    // G(v1, v5, v9, v13, m2, m3)
+    v.v1 = v.v1 + v.v5 + m2
+    v.v13 = rotr32(v.v13 ^ v.v1, 16)
+    v.v9 = v.v9 + v.v13
+    v.v5 = rotr32(v.v5 ^ v.v9, 12)
+    v.v1 = v.v1 + v.v5 + m3
+    v.v13 = rotr32(v.v13 ^ v.v1, 8)
+    v.v9 = v.v9 + v.v13
+    v.v5 = rotr32(v.v5 ^ v.v9, 7)
+
+    // G(v2, v6, v10, v14, m4, m5)
+    v.v2 = v.v2 + v.v6 + m4
+    v.v14 = rotr32(v.v14 ^ v.v2, 16)
+    v.v10 = v.v10 + v.v14
+    v.v6 = rotr32(v.v6 ^ v.v10, 12)
+    v.v2 = v.v2 + v.v6 + m5
+    v.v14 = rotr32(v.v14 ^ v.v2, 8)
+    v.v10 = v.v10 + v.v14
+    v.v6 = rotr32(v.v6 ^ v.v10, 7)
+
+    // G(v3, v7, v11, v15, m6, m7)
+    v.v3 = v.v3 + v.v7 + m6
+    v.v15 = rotr32(v.v15 ^ v.v3, 16)
+    v.v11 = v.v11 + v.v15
+    v.v7 = rotr32(v.v7 ^ v.v11, 12)
+    v.v3 = v.v3 + v.v7 + m7
+    v.v15 = rotr32(v.v15 ^ v.v3, 8)
+    v.v11 = v.v11 + v.v15
+    v.v7 = rotr32(v.v7 ^ v.v11, 7)
+
+    // G(v0, v5, v10, v15, m8, m9)
+    v.v0 = v.v0 + v.v5 + m8
+    v.v15 = rotr32(v.v15 ^ v.v0, 16)
+    v.v10 = v.v10 + v.v15
+    v.v5 = rotr32(v.v5 ^ v.v10, 12)
+    v.v0 = v.v0 + v.v5 + m9
+    v.v15 = rotr32(v.v15 ^ v.v0, 8)
+    v.v10 = v.v10 + v.v15
+    v.v5 = rotr32(v.v5 ^ v.v10, 7)
+
+    // G(v1, v6, v11, v12, m10, m11)
+    v.v1 = v.v1 + v.v6 + m10
+    v.v12 = rotr32(v.v12 ^ v.v1, 16)
+    v.v11 = v.v11 + v.v12
+    v.v6 = rotr32(v.v6 ^ v.v11, 12)
+    v.v1 = v.v1 + v.v6 + m11
+    v.v12 = rotr32(v.v12 ^ v.v1, 8)
+    v.v11 = v.v11 + v.v12
+    v.v6 = rotr32(v.v6 ^ v.v11, 7)
+
+    // G(v2, v7, v8, v13, m12, m13)
+    v.v2 = v.v2 + v.v7 + m12
+    v.v13 = rotr32(v.v13 ^ v.v2, 16)
+    v.v8 = v.v8 + v.v13
+    v.v7 = rotr32(v.v7 ^ v.v8, 12)
+    v.v2 = v.v2 + v.v7 + m13
+    v.v13 = rotr32(v.v13 ^ v.v2, 8)
+    v.v8 = v.v8 + v.v13
+    v.v7 = rotr32(v.v7 ^ v.v8, 7)
+
+    // G(v3, v4, v9, v14, m14, m15)
+    v.v3 = v.v3 + v.v4 + m14
+    v.v14 = rotr32(v.v14 ^ v.v3, 16)
+    v.v9 = v.v9 + v.v14
+    v.v4 = rotr32(v.v4 ^ v.v9, 12)
+    v.v3 = v.v3 + v.v4 + m15
+    v.v14 = rotr32(v.v14 ^ v.v3, 8)
+    v.v9 = v.v9 + v.v14
+    v.v4 = rotr32(v.v4 ^ v.v9, 7)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn blake2s_compress_words(
+    mut st: Blake2sState,
+    m0: u32, m1: u32, m2: u32, m3: u32,
+    m4: u32, m5: u32, m6: u32, m7: u32,
+    m8: u32, m9: u32, m10: u32, m11: u32,
+    m12: u32, m13: u32, m14: u32, m15: u32,
+    t0: u32, t1: u32, is_last: u32,
+) {
+    let f0: u32 = if is_last != 0 { 0xFFFF_FFFF } else { 0 }
+    let v = Blake2sWork {
+        v0: st.h0, v1: st.h1, v2: st.h2, v3: st.h3,
+        v4: st.h4, v5: st.h5, v6: st.h6, v7: st.h7,
+        v8: B2S_IV0, v9: B2S_IV1, v10: B2S_IV2, v11: B2S_IV3,
+        v12: B2S_IV4 ^ t0, v13: B2S_IV5 ^ t1, v14: B2S_IV6 ^ f0, v15: B2S_IV7,
+    }
+
+    // 10 rounds using RFC 7693 SIGMA permutations (compile-time resolved, zero table loads)
+    b2s_round(mut v, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15)
+    b2s_round(mut v, m14, m10, m4, m8, m9, m15, m13, m6, m1, m12, m0, m2, m11, m7, m5, m3)
+    b2s_round(mut v, m11, m8, m12, m0, m5, m2, m15, m13, m10, m14, m3, m6, m7, m1, m9, m4)
+    b2s_round(mut v, m7, m9, m3, m1, m13, m12, m11, m14, m2, m6, m5, m10, m4, m0, m15, m8)
+    b2s_round(mut v, m9, m0, m5, m7, m2, m4, m10, m15, m14, m1, m11, m12, m6, m8, m3, m13)
+    b2s_round(mut v, m2, m12, m6, m10, m0, m11, m8, m3, m4, m13, m7, m5, m15, m14, m1, m9)
+    b2s_round(mut v, m12, m5, m1, m15, m14, m13, m4, m10, m0, m7, m6, m3, m9, m2, m8, m11)
+    b2s_round(mut v, m13, m11, m7, m14, m12, m1, m3, m9, m5, m0, m15, m4, m8, m6, m2, m10)
+    b2s_round(mut v, m6, m15, m14, m9, m11, m3, m0, m8, m12, m2, m13, m7, m1, m4, m10, m5)
+    b2s_round(mut v, m10, m2, m8, m4, m7, m6, m1, m5, m15, m11, m9, m14, m3, m12, m13, m0)
+
+    st.h0 = st.h0 ^ v.v0 ^ v.v8
+    st.h1 = st.h1 ^ v.v1 ^ v.v9
+    st.h2 = st.h2 ^ v.v2 ^ v.v10
+    st.h3 = st.h3 ^ v.v3 ^ v.v11
+    st.h4 = st.h4 ^ v.v4 ^ v.v12
+    st.h5 = st.h5 ^ v.v5 ^ v.v13
+    st.h6 = st.h6 ^ v.v6 ^ v.v14
+    st.h7 = st.h7 ^ v.v7 ^ v.v15
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn blake2s_compress_block(
+    mut st: Blake2sState, block: [u8], t0: u32, t1: u32, is_last: u32,
+) {
+    if block.len() < 64 {
+        return
+    }
+    let m0 = std.bytes.load_u32_le(block, 0)
+    let m1 = std.bytes.load_u32_le(block, 4)
+    let m2 = std.bytes.load_u32_le(block, 8)
+    let m3 = std.bytes.load_u32_le(block, 12)
+    let m4 = std.bytes.load_u32_le(block, 16)
+    let m5 = std.bytes.load_u32_le(block, 20)
+    let m6 = std.bytes.load_u32_le(block, 24)
+    let m7 = std.bytes.load_u32_le(block, 28)
+    let m8 = std.bytes.load_u32_le(block, 32)
+    let m9 = std.bytes.load_u32_le(block, 36)
+    let m10 = std.bytes.load_u32_le(block, 40)
+    let m11 = std.bytes.load_u32_le(block, 44)
+    let m12 = std.bytes.load_u32_le(block, 48)
+    let m13 = std.bytes.load_u32_le(block, 52)
+    let m14 = std.bytes.load_u32_le(block, 56)
+    let m15 = std.bytes.load_u32_le(block, 60)
+    blake2s_compress_words(
+        mut st,
+        m0, m1, m2, m3, m4, m5, m6, m7,
+        m8, m9, m10, m11, m12, m13, m14, m15,
+        t0, t1, is_last,
+    )
+}
+
+/// Single 64-byte BLAKE2s compression function (`F`).
+/// Returns 0 on success, -1 if `h.len() < 8` or `block.len() < 64`.
+pub fn blake2s_compress(
+    mut h: [u32], block: [u8], t0: u32, t1: u32, is_last: u32,
+) -> i32 {
+    if h.len() < 8 || block.len() < 64 {
+        return -1
+    }
+    let st = Blake2sState {
+        h0: h[0], h1: h[1], h2: h[2], h3: h[3],
+        h4: h[4], h5: h[5], h6: h[6], h7: h[7],
+    }
+    blake2s_compress_block(mut st, block, t0, t1, is_last)
+    h[0] = st.h0
+    h[1] = st.h1
+    h[2] = st.h2
+    h[3] = st.h3
+    h[4] = st.h4
+    h[5] = st.h5
+    h[6] = st.h6
+    h[7] = st.h7
+    0
+}
+
+@c_fn("blood_blake2s_compress", signal_safe: true)
+pub fn blood_blake2s_compress(
+    mut h: [u32], block: [u8], t0: u32, t1: u32, is_last: u32,
+) -> i32 {
+    blake2s_compress(mut h, block, t0, t1, is_last)
+}
+
+/// Unkeyed RFC 7693 BLAKE2s-256 one-shot hash.
+/// Returns 0 on success, -1 if `out.len() < 32`.
+@overflow(wrap)
+pub fn blake2s_256(data: [u8], mut out: [u8]) -> i32 {
+    if out.len() < 32 {
+        return -1
+    }
+    let st = Blake2sState {
+        h0: B2S_IV0 ^ 0x0101_0020,
+        h1: B2S_IV1,
+        h2: B2S_IV2,
+        h3: B2S_IV3,
+        h4: B2S_IV4,
+        h5: B2S_IV5,
+        h6: B2S_IV6,
+        h7: B2S_IV7,
+    }
+
+    let len: u64 = data.len()
+    let pos: u64 = 0
+    let t0: u32 = 0
+    let t1: u32 = 0
+
+    // Compress all non-final full 64-byte blocks directly in place (zero copy).
+    // Strict `<` ensures a message of exact 64*k length (k >= 1) finishes its
+    // last 64-byte block with `is_last = 1`.
+    while pos + 64 < len {
+        let next_t0: u32 = t0 + 64
+        if next_t0 < t0 {
+            t1 += 1
+        }
+        t0 = next_t0
+        blake2s_compress_block(mut st, data[pos..pos + 64], t0, t1, 0)
+        pos += 64
+    }
+
+    let rem: u64 = len - pos
+    let final_t0: u32 = t0 + rem.to_u32()
+    if final_t0 < t0 {
+        t1 += 1
+    }
+    t0 = final_t0
+
+    if rem == 64 {
+        blake2s_compress_block(mut st, data[pos..pos + 64], t0, t1, 1)
+    } else {
+        let tail = [0u8; 64]
+        let i: u64 = 0
+        while i < rem {
+            tail[i] = data[pos + i]
+            i += 1
+        }
+        blake2s_compress_block(mut st, tail, t0, t1, 1)
+    }
+
+    store_u64_le(mut out, 0, pack_u64(st.h0, st.h1))
+    store_u64_le(mut out, 8, pack_u64(st.h2, st.h3))
+    store_u64_le(mut out, 16, pack_u64(st.h4, st.h5))
+    store_u64_le(mut out, 24, pack_u64(st.h6, st.h7))
+    0
+}
+
+@c_fn("blood_blake2s_256", signal_safe: true)
+pub fn blood_blake2s_256(data: [u8], mut out: [u8]) -> i32 {
+    blake2s_256(data, mut out)
+}
+
+/// Entry point referencing all `@c_fn` exports so tree-shaking retains them in `--emit ir`.
+pub fn main() -> u8 {
+    let data = [0x61u8; 96]
+    let h = blood_xxh64(data, 0)
+
+    let key = [0u32; 8]
+    let nonce = [0u32; 3]
+    let st16 = [0u32; 16]
+    let blk = [0u8; 64]
+    let dst = [0u8; 96]
+    let r1 = blood_chacha20_block(st16, mut blk)
+    let r2 = blood_chacha20_xor(key, nonce, 1, data, mut dst)
+    let r3 = blood_chacha20_xor_inplace(key, nonce, 1, mut dst)
+
+    let digest = [0u8; 32]
+    let h8 = [0u32; 8]
+    let r4 = blood_blake2s_256(data, mut digest)
+    let r5 = blood_blake2s_compress(mut h8, blk, 64, 0, 1)
+
+    if r1 != 0 || r2 != 96 || r3 != 96 || r4 != 0 || r5 != 0 {
+        return 1
+    }
+    ((h ^ digest[0].to_u64() ^ dst[0].to_u64() ^ h8[0].to_u64()) & 255).to_u8()
+}

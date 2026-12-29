@@ -1,0 +1,155 @@
+// Comprehensive zero-heap unit & differential tests for Slicing-by-8 `crc32_blood`.
+
+priv const POLY_IEEE: u32 = 0xEDB8_8320
+priv const POLY_CASTAGNOLI: u32 = 0x82F6_3B78
+
+/// Bit-by-bit reference oracle matching Linux kernel `lib/crc32.c` LSB-first semantics.
+@overflow(wrap)
+priv fn bitwise_crc_le(init_crc: u32, data: [u8], poly: u32) -> u32 {
+    let crc: u32 = init_crc
+    let i: u64 = 0
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let bit: u64 = 0
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ poly
+            } else {
+                crc = crc >> 1
+            }
+            bit += 1
+        }
+        i += 1
+    }
+    crc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn crc32_le_zero_alloc(seed: u32, data: [u8]) -> u32 {
+    crc32_le(seed, data)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn crc32c_zero_alloc(seed: u32, data: [u8]) -> u32 {
+    crc32c(seed, data)
+}
+
+test "standard IEEE 802.3 and Castagnoli RFC 3720 check vectors (zero alloc)" {
+    let check_str = b"123456789"
+
+    // Linux kernel crc32_le has NO internal pre/post inversion:
+    // ~blood_crc32_le(~0, "123456789") == 0xCBF43926
+    assert (blood_crc32_le(0xFFFF_FFFF, check_str) ^ 0xFFFF_FFFF) == 0xCBF4_3926
+    assert (crc32_le_zero_alloc(0xFFFF_FFFF, check_str) ^ 0xFFFF_FFFF) == 0xCBF4_3926
+    assert crc32_le_zero_alloc(0xFFFF_FFFF, check_str) == 0x340B_C6D9
+    assert crc32_ieee(check_str) == 0xCBF4_3926
+
+    // Linux kernel __crc32c_le has NO internal pre/post inversion:
+    // ~blood_crc32c(~0, "123456789") == 0xE3069283
+    assert (blood_crc32c(0xFFFF_FFFF, check_str) ^ 0xFFFF_FFFF) == 0xE306_9283
+    assert (crc32c_zero_alloc(0xFFFF_FFFF, check_str) ^ 0xFFFF_FFFF) == 0xE306_9283
+    assert crc32c_zero_alloc(0xFFFF_FFFF, check_str) == 0x1CF9_6D7C
+    assert crc32c_std(check_str) == 0xE306_9283
+
+    // Empty slices preserve arbitrary seed verbatim
+    assert crc32_le_zero_alloc(0, b"") == 0
+    assert crc32_le_zero_alloc(0xFFFF_FFFF, b"") == 0xFFFF_FFFF
+    assert crc32_le_zero_alloc(0xA5A5_5A5A, b"") == 0xA5A5_5A5A
+    assert crc32c_zero_alloc(0, b"") == 0
+    assert crc32c_zero_alloc(0xFFFF_FFFF, b"") == 0xFFFF_FFFF
+    assert crc32c_zero_alloc(0x1357_9BDF, b"") == 0x1357_9BDF
+}
+
+test "RFC 3720 32-byte known CRC32C and IEEE vectors (zero alloc)" {
+    let zeros = [0x00u8; 32]
+    assert crc32c_std(zeros) == 0x8A91_36AA
+    assert crc32_ieee(zeros) == 0x190A_55AD
+
+    let ones = [0xFFu8; 32]
+    assert crc32c_std(ones) == 0x62A8_AB43
+    assert crc32_ieee(ones) == 0xFF6C_AB0B
+
+    let asc = [0u8; 32]
+    let desc = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        asc[i] = i.to_u8()
+        desc[i] = (31 - i).to_u8()
+        i += 1
+    }
+    assert crc32c_std(asc) == 0x46DD_794E
+    assert crc32c_std(desc) == 0x113F_DB5C
+}
+
+test "0..256 byte length sweep matches bitwise oracle for arbitrary seeds (zero alloc)" {
+    let buf = [0u8; 256]
+    let i: u64 = 0
+    while i < 256 {
+        buf[i] = ((i * 131 + 17) & 0xFF).to_u8()
+        i += 1
+    }
+
+    let len: u64 = 0
+    while len <= 256 {
+        let seed: u32 = ((len * 0x9E37_79B1) ^ 0xDEAD_BEEF).to_u32()
+        let slice = buf[0..len]
+        assert crc32_le_zero_alloc(seed, slice) == bitwise_crc_le(seed, slice, POLY_IEEE)
+        assert crc32c_zero_alloc(seed, slice) == bitwise_crc_le(seed, slice, POLY_CASTAGNOLI)
+        len += 1
+    }
+    assert len == 257
+}
+
+test "all unaligned slice offsets 0..7 match bitwise oracle (zero alloc)" {
+    let buf = [0u8; 80]
+    let i: u64 = 0
+    while i < 80 {
+        buf[i] = ((i * 73 + 5) & 0xFF).to_u8()
+        i += 1
+    }
+
+    let off: u64 = 0
+    while off < 8 {
+        let len: u64 = 0
+        while len <= 64 {
+            let s = buf[off..(off + len)]
+            let seed: u32 = 0x1234_5678 ^ off.to_u32()
+            assert crc32_le_zero_alloc(seed, s) == bitwise_crc_le(seed, s, POLY_IEEE)
+            assert crc32c_zero_alloc(seed, s) == bitwise_crc_le(seed, s, POLY_CASTAGNOLI)
+            len += 1
+        }
+        off += 1
+    }
+    assert off == 8
+}
+
+test "streaming associativity across arbitrary chunk splits on 4096B page (zero alloc)" {
+    let page = [0u8; 4096]
+    let i: u64 = 0
+    while i < 4096 {
+        page[i] = ((i * 29 + (i >> 4)) & 0xFF).to_u8()
+        i += 1
+    }
+
+    let full_ieee = crc32_le_zero_alloc(0xFFFF_FFFF, page)
+    let full_c = crc32c_zero_alloc(0xFFFF_FFFF, page)
+
+    let splits = [1u64, 3, 7, 8, 9, 15, 16, 31, 63, 127, 513, 1024, 2047, 4095]
+    let k: u64 = 0
+    while k < splits.len() {
+        let cut = splits[k]
+        let a_ieee = crc32_le_zero_alloc(0xFFFF_FFFF, page[0..cut])
+        let b_ieee = crc32_le_zero_alloc(a_ieee, page[cut..4096])
+        assert b_ieee == full_ieee
+
+        let a_c = crc32c_zero_alloc(0xFFFF_FFFF, page[0..cut])
+        let b_c = crc32c_zero_alloc(a_c, page[cut..4096])
+        assert b_c == full_c
+        k += 1
+    }
+    assert k == splits.len()
+}
+
+test "main smoke check" {
+    assert main() == 0
+}

@@ -1,0 +1,61 @@
+@budget(max_heap_allocs: 0)
+priv fn run_pid_step_zero_alloc(
+    mut st: ThermalPidState,
+    temp_mc: i32,
+    dt_ms: u32,
+    min_khz: u32,
+    max_khz: u32,
+    load_pct: u32,
+) -> u32 {
+    thermal_pid_step_core(mut st, temp_mc, dt_ms, min_khz, max_khz, load_pct)
+}
+
+priv fn make_zero_state() -> ThermalPidState {
+    ThermalPidState {
+        integral_mc_ms: 0,
+        prev_temp_mc: 0,
+        last_cap_khz: 0,
+        target_mc: 0,
+        max_temp_mc: 0,
+        kp_num: 0,
+        ki_num: 0,
+        kd_num: 0,
+        steps: 0,
+        throttled_steps: 0,
+        peak_temp_mc: 0,
+        headroom_mc: 0,
+    }
+}
+
+test "thermal pid cool zone zero throttling at 61.8C" {
+    let st = make_zero_state()
+    thermal_pid_init_state(mut st)
+    assert st.target_mc == 72_000
+    assert st.max_temp_mc == 82_000
+
+    let cap = run_pid_step_zero_alloc(mut st, 61_800, 100, 850_000, 2_450_000, 85)
+    assert cap == 2_450_000
+    assert st.throttled_steps == 0
+    assert st.headroom_mc == 10_200
+}
+
+test "thermal pid glide emergency and edge cases" {
+    let st = make_zero_state()
+    thermal_pid_init_state(mut st)
+
+    // Smooth glide at 74C
+    let f1 = run_pid_step_zero_alloc(mut st, 74_000, 100, 850_000, 2_450_000, 95)
+    assert f1 > 850_000 && f1 < 2_450_000
+
+    // Hard safety at 85C
+    let f2 = run_pid_step_zero_alloc(mut st, 85_000, 100, 850_000, 2_450_000, 100)
+    assert f2 == 850_000
+    assert st.peak_temp_mc == 85_000
+
+    // Edge cases: dt=0, min>max, extreme temps, NULL export
+    let f3 = run_pid_step_zero_alloc(mut st, 75_000, 0, 2_450_000, 850_000, 50)
+    assert f3 == 850_000
+    blood_thermal_pid_init(.None)
+    assert blood_thermal_pid_step(.None, 61_800, 100, 500_000, 2_175_000, 80) == 2_175_000
+    assert blood_thermal_pid_step(.None, 85_000, 100, 500_000, 2_175_000, 80) == 500_000
+}

@@ -1,0 +1,387 @@
+// Freestanding AArch64 Linux Kernel Closed-Loop Thermal PID & Overclock Governor
+// Target: Helio G85 (MT6768) Overclock — 2.45 GHz Big / 2.175 GHz Little
+//
+// Design:
+// - Pure fixed-point integer arithmetic (Q16 throttle fraction, zero FP/NEON).
+// - Zero heap allocations, zero libc/std.sys, zero TLS, zero tpidr_el0, zero x18.
+// - Explicit 3-zone thermal state machine: Cool (< target - 4C), PidGlide, EmergencyClamp.
+// - Anti-windup clamped integral + thermal-velocity (derivative) spike predictor +
+//   smooth slew-rate limiting to eliminate MediaTek's cliff-drop throttling.
+// - Note on FFI attribute: uses `@export` with `Option<std.ffi.MutPtr<ThermalPidState>>`
+//   and zero top-level `const` items rather than `@c_fn(..., signal_safe: true)` because
+//   in Blood v0.0.26 `@c_fn(signal_safe: true)` forbids `provide { std.Unsafe }` needed to
+//   dereference `MutPtr`, while non-optional `MutPtr`/`mut struct` traps on NULL entry.
+//   This yields identical C ABI (`struct thermal_pid_state *`), zero TLS/tpidr_el0,
+//   zero `__blood_export_enter`, zero traps on NULL, and empty `nm -u`.
+
+/// Flat C-ABI thermal PID state (64 bytes, 8-byte aligned).
+@repr(C) @derive(Copy)
+pub struct ThermalPidState {
+    pub integral_mc_ms: i64
+    pub prev_temp_mc: i32
+    pub last_cap_khz: u32
+    pub target_mc: i32
+    pub max_temp_mc: i32
+    pub kp_num: i32
+    pub ki_num: i32
+    pub kd_num: i32
+    pub steps: u64
+    pub throttled_steps: u64
+    pub peak_temp_mc: i32
+    pub headroom_mc: i32
+}
+
+/// Explicit thermal operating regime (no implicit boolean combinations).
+@derive(Copy, Eq)
+priv enum ThermalZone {
+    Cool
+    PidGlide
+    EmergencyClamp
+}
+
+// Inlineable constant helpers (no top-level `const` so Blood emits zero TLS/init stubs).
+@inline(always) priv fn default_target_mc() -> i32 { 72_000 }
+@inline(always) priv fn default_max_temp_mc() -> i32 { 82_000 }
+@inline(always) priv fn engage_band_mc() -> i32 { 4_000 }
+@inline(always) priv fn emergency_hard_margin_mc() -> i32 { 3_000 }
+@inline(always) priv fn default_kp() -> i32 { 75 }
+@inline(always) priv fn default_ki() -> i32 { 35 }
+@inline(always) priv fn default_kd() -> i32 { 260 }
+@inline(always) priv fn temp_floor_mc() -> i32 { -40_000 }
+@inline(always) priv fn temp_ceil_mc() -> i32 { 150_000 }
+@inline(always) priv fn max_dt_ms() -> u32 { 10_000 }
+@inline(always) priv fn integral_max_mc_ms() -> i64 { 40_000_000 }
+@inline(always) priv fn q16_one() -> i64 { 65_536 }
+
+@inline(always)
+priv fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline(always)
+priv fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline(always)
+priv fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline(always)
+priv fn classify_zone(temp_mc: i32, engage_mc: i32, max_temp_mc: i32) -> ThermalZone {
+    if temp_mc >= max_temp_mc {
+        .EmergencyClamp
+    } else if temp_mc < engage_mc {
+        .Cool
+    } else {
+        .PidGlide
+    }
+}
+
+/// Apply Q16 throttle fraction (`0` = `hi`, `65536` = `lo`) safely in u64.
+@inline(always)
+@overflow(wrap)
+priv fn apply_throttle_q16(lo: u32, hi: u32, throttle_q16: i64) -> u32 {
+    if hi <= lo {
+        return hi
+    }
+    let q = clamp_i64(throttle_q16, 0, q16_one()).to_u64()
+    let span: u64 = (hi - lo).to_u64()
+    let cut: u64 = (span * q) >> 16
+    if cut >= span {
+        lo
+    } else {
+        (hi.to_u64() - cut).to_u32()
+    }
+}
+
+/// Pure Blood state initializer (callable from both FFI and Blood tests).
+pub fn thermal_pid_init_state(mut st: ThermalPidState) {
+    st.integral_mc_ms = 0
+    st.prev_temp_mc = 0
+    st.last_cap_khz = 0
+    st.target_mc = default_target_mc()
+    st.max_temp_mc = default_max_temp_mc()
+    st.kp_num = default_kp()
+    st.ki_num = default_ki()
+    st.kd_num = default_kd()
+    st.steps = 0
+    st.throttled_steps = 0
+    st.peak_temp_mc = 0
+    st.headroom_mc = default_target_mc()
+}
+
+/// Stateless fallback used only if C passes a NULL state pointer.
+@overflow(wrap)
+priv fn stateless_fallback_khz(temp_mc: i32, min_khz: u32, max_khz: u32) -> u32 {
+    let hi = max_khz
+    let lo = if min_khz <= max_khz { min_khz } else { max_khz }
+    let t = clamp_i32(temp_mc, temp_floor_mc(), temp_ceil_mc())
+    let engage = default_target_mc() - engage_band_mc()
+    let max_t = default_max_temp_mc()
+    if t >= max_t {
+        return lo
+    }
+    if t <= engage {
+        return hi
+    }
+    let span_mc: i64 = (max_t - engage).to_i64()
+    let err_mc: i64 = (t - engage).to_i64()
+    let q = (err_mc * q16_one()) / span_mc
+    apply_throttle_q16(lo, hi, q)
+}
+
+/// Core pure-Blood PID + thermal-velocity step (zero traps, zero FP, zero heap).
+@overflow(wrap)
+pub fn thermal_pid_step_core(
+    mut st: ThermalPidState,
+    temp_mc: i32,
+    dt_ms: u32,
+    min_khz: u32,
+    max_khz: u32,
+    cur_load_pct: u32,
+) -> u32 {
+    // 1. Normalize frequency bounds: always honor max_khz ceiling even if min_khz > max_khz.
+    let hi: u32 = max_khz
+    let lo: u32 = if min_khz <= max_khz { min_khz } else { max_khz }
+    let span: u64 = (hi - lo).to_u64()
+
+    // 2. Sanitize temperature, dt, load, and state parameters (safe even on zeroed struct).
+    let temp: i32 = clamp_i32(temp_mc, temp_floor_mc(), temp_ceil_mc())
+    let dt_eff: u32 = if dt_ms > max_dt_ms() { max_dt_ms() } else { dt_ms }
+    let load: u32 = if cur_load_pct > 100 { 100 } else { cur_load_pct }
+
+    let target: i32 = if st.target_mc >= 30_000 && st.target_mc <= 110_000 {
+        st.target_mc
+    } else {
+        default_target_mc()
+    }
+    let max_t: i32 = if st.max_temp_mc >= target + 2_000 && st.max_temp_mc <= 125_000 {
+        st.max_temp_mc
+    } else {
+        target + 10_000
+    }
+    let engage: i32 = target - engage_band_mc()
+    let kp: i64 = clamp_i32(if st.kp_num > 0 { st.kp_num } else { default_kp() }, 1, 2_000).to_i64()
+    let ki: i64 = clamp_i32(if st.ki_num >= 0 { st.ki_num } else { default_ki() }, 0, 2_000).to_i64()
+    let kd: i64 = clamp_i32(if st.kd_num >= 0 { st.kd_num } else { default_kd() }, 0, 5_000).to_i64()
+
+    let is_first: bool = st.steps == 0
+    let prev_t: i32 = if is_first { temp } else { clamp_i32(st.prev_temp_mc, temp_floor_mc(), temp_ceil_mc()) }
+
+    // 3. Compute thermal velocity (mC/s) cleanly when dt_eff > 0.
+    let vel_mc_s: i64 = if !is_first && dt_eff > 0 {
+        let dtemp: i64 = (temp - prev_t).to_i64()
+        let raw_vel: i64 = (dtemp * 1_000) / dt_eff.to_i64()
+        clamp_i64(raw_vel, -20_000, 20_000)
+    } else {
+        0
+    }
+
+    // 4. Evaluate explicit 3-zone thermal controller.
+    let zone = classify_zone(temp, engage, max_t)
+    let out_khz: u32 = match zone {
+        .Cool => {
+            // Below target - 4C (68C): smoothly bleed integral and grant full max_khz!
+            if st.integral_mc_ms > 0 {
+                let cool_margin: i64 = (engage - temp).to_i64()
+                let time_bleed: i64 = if dt_eff > 0 {
+                    (cool_margin * dt_eff.to_i64()) >> 1
+                } else {
+                    0
+                }
+                let exp_bleed: i64 = st.integral_mc_ms >> 2
+                let min_bleed: i64 = if exp_bleed > 250_000 { exp_bleed } else { 250_000 }
+                let bleed: i64 = if time_bleed > min_bleed { time_bleed } else { min_bleed }
+                let next_i: i64 = st.integral_mc_ms - bleed
+                st.integral_mc_ms = if next_i > 0 { next_i } else { 0 }
+            } else {
+                st.integral_mc_ms = 0
+            }
+            hi
+        },
+        .PidGlide => {
+            // 68C .. 82C: smooth proportional + anti-windup integral + derivative spike damping.
+            let zone_span_mc: i64 = (max_t - engage).to_i64()
+            let err_engage: i64 = (temp - engage).to_i64()
+            let err_target: i64 = (temp - target).to_i64()
+
+            // Update anti-windup clamped integral (accumulates above target, unwinds below target).
+            let cur_i: i64 = clamp_i64(st.integral_mc_ms, 0, integral_max_mc_ms())
+            let next_i: i64 = if dt_eff > 0 {
+                let di: i64 = err_target * dt_eff.to_i64()
+                // Unwind slightly faster when below target so post-spike recovery is crisp.
+                let adj_di: i64 = if di < 0 { di + (di >> 1) } else { di }
+                clamp_i64(cur_i + adj_di, 0, integral_max_mc_ms())
+            } else {
+                cur_i
+            }
+            st.integral_mc_ms = next_i
+
+            // P term: 0% at 68C, smooth rise across [68C, 82C).
+            let raw_den: i64 = zone_span_mc * 100
+            let p_den: i64 = if raw_den > 0 { raw_den } else { 1 }
+            let p_q16: i64 = (err_engage * kp * q16_one()) / p_den
+
+            // I term: steady-state trim (div by 1000 first to keep intermediates tiny).
+            let i_q16: i64 = ((next_i / 1_000) * ki * q16_one()) / 4_000_000
+
+            // D term: thermal-velocity spike predictor, load-aware.
+            let raw_d_q16: i64 = if vel_mc_s > 0 {
+                let base_d: i64 = (vel_mc_s * kd * q16_one()) / 10_000_000
+                if load >= 85 {
+                    base_d + (base_d >> 3)
+                } else if load <= 25 {
+                    base_d >> 1
+                } else {
+                    base_d
+                }
+            } else if vel_mc_s < 0 {
+                // Gentle 1/4 relief when cooling rapidly.
+                -((-vel_mc_s * kd * q16_one()) / 40_000_000)
+            } else {
+                0
+            }
+
+            let total_q16: i64 = clamp_i64(p_q16 + i_q16 + raw_d_q16, 0, q16_one())
+            let desired: u32 = apply_throttle_q16(lo, hi, total_q16)
+
+            // Smooth slew-rate glide (prevents MediaTek-style sudden cliff drops).
+            if !is_first && span > 0 && st.last_cap_khz >= lo && st.last_cap_khz <= hi && dt_eff > 0 {
+                let prev_cap: u32 = st.last_cap_khz
+                if desired < prev_cap {
+                    // Faster response during steep positive thermal spikes (>= +4C/s).
+                    let rate_den: u64 = if vel_mc_s >= 4_000 { 400 } else { 800 }
+                    let scaled: u64 = (span * dt_eff.to_u64()) / rate_den
+                    let min_step: u64 = span >> 4
+                    let max_drop: u64 = if scaled > min_step { scaled } else { min_step }
+                    let floor_khz: u32 = if prev_cap.to_u64() > max_drop {
+                        let cand = (prev_cap.to_u64() - max_drop).to_u32()
+                        if cand < lo { lo } else { cand }
+                    } else {
+                        lo
+                    }
+                    if desired < floor_khz { floor_khz } else { desired }
+                } else if desired > prev_cap {
+                    let scaled: u64 = (span * dt_eff.to_u64()) / 1_000
+                    let min_step: u64 = span >> 4
+                    let max_rise: u64 = if scaled > min_step { scaled } else { min_step }
+                    let ceil_khz: u64 = prev_cap.to_u64() + max_rise
+                    let capped: u32 = if ceil_khz > hi.to_u64() { hi } else { ceil_khz.to_u32() }
+                    if desired > capped { capped } else { desired }
+                } else {
+                    desired
+                }
+            } else {
+                desired
+            }
+        },
+        .EmergencyClamp => {
+            // Hard safety invariant at >= max_temp_mc (82C): rapidly ramp to min_khz.
+            let emg_dt: i64 = if dt_eff > 0 { dt_eff.to_i64() } else { 100 }
+            let cur_i: i64 = clamp_i64(st.integral_mc_ms, 0, integral_max_mc_ms())
+            let err_t: i64 = (temp - target).to_i64()
+            st.integral_mc_ms = clamp_i64(cur_i + err_t * emg_dt, 0, integral_max_mc_ms())
+
+            let hard_t: i32 = max_t + emergency_hard_margin_mc()
+            if temp >= hard_t || span == 0 {
+                lo
+            } else {
+                // Steep linear ceiling down to lo over [82C, 85C] + rapid halving from last_cap.
+                // Never raise frequency when already in or entering EmergencyClamp!
+                let rem_mc: u64 = (hard_t - temp).to_u64()
+                let margin_mc: u64 = emergency_hard_margin_mc().to_u64()
+                let linear_cap: u32 = (lo.to_u64() + ((span >> 2) * rem_mc) / margin_mc).to_u32()
+                if !is_first && st.last_cap_khz <= hi {
+                    if st.last_cap_khz <= lo {
+                        lo
+                    } else {
+                        let halved: u32 = lo + ((st.last_cap_khz - lo) >> 1)
+                        if halved < linear_cap { halved } else { linear_cap }
+                    }
+                } else {
+                    linear_cap
+                }
+            }
+        },
+    }
+
+    let final_khz: u32 = clamp_u32(out_khz, lo, hi)
+
+    // 5. Update telemetry & state.
+    st.steps = st.steps + 1
+    if final_khz < hi {
+        st.throttled_steps = st.throttled_steps + 1
+    }
+    if is_first || temp > st.peak_temp_mc {
+        st.peak_temp_mc = temp
+    }
+    st.headroom_mc = target - temp
+    st.prev_temp_mc = temp
+    st.last_cap_khz = final_khz
+    final_khz
+}
+
+/// C-ABI initializer: `void blood_thermal_pid_init(struct thermal_pid_state *st)`
+/// Null-safe with zero traps.
+@export("blood_thermal_pid_init")
+pub fn blood_thermal_pid_init(st: Option<std.ffi.MutPtr<ThermalPidState>>) {
+    let .Some(ptr) = st else { return }
+    provide { std.Unsafe } {
+        let s = ThermalPidState {
+            integral_mc_ms: 0,
+            prev_temp_mc: 0,
+            last_cap_khz: 0,
+            target_mc: default_target_mc(),
+            max_temp_mc: default_max_temp_mc(),
+            kp_num: default_kp(),
+            ki_num: default_ki(),
+            kd_num: default_kd(),
+            steps: 0,
+            throttled_steps: 0,
+            peak_temp_mc: 0,
+            headroom_mc: default_target_mc(),
+        }
+        std.ffi.MutPtr.write(ptr, s)
+    }
+}
+
+/// C-ABI closed-loop step:
+/// `uint32_t blood_thermal_pid_step(struct thermal_pid_state *st, int32_t temp_mc,
+///                                  uint32_t dt_ms, uint32_t min_khz,
+///                                  uint32_t max_khz, uint32_t cur_load_pct)`
+/// Null-safe and edge-case safe with zero traps.
+@export("blood_thermal_pid_step")
+pub fn blood_thermal_pid_step(
+    st: Option<std.ffi.MutPtr<ThermalPidState>>,
+    temp_mc: i32,
+    dt_ms: u32,
+    min_khz: u32,
+    max_khz: u32,
+    cur_load_pct: u32,
+) -> u32 {
+    let .Some(ptr) = st else {
+        return stateless_fallback_khz(temp_mc, min_khz, max_khz)
+    }
+    provide { std.Unsafe } {
+        let s = std.ffi.MutPtr.read(ptr)
+        let cap = thermal_pid_step_core(mut s, temp_mc, dt_ms, min_khz, max_khz, cur_load_pct)
+        std.ffi.MutPtr.write(ptr, s)
+        cap
+    }
+}
+
+/// Root entry point keeping both exported symbols live during `--release --emit ir`.
+pub fn main() -> u8 {
+    blood_thermal_pid_init(.None)
+    let f0 = blood_thermal_pid_step(.None, 61_800, 100, 850_000, 2_450_000, 80)
+    let s = ThermalPidState {
+        integral_mc_ms: 0, prev_temp_mc: 0, last_cap_khz: 0,
+        target_mc: 0, max_temp_mc: 0, kp_num: 0, ki_num: 0, kd_num: 0,
+        steps: 0, throttled_steps: 0, peak_temp_mc: 0, headroom_mc: 0,
+    }
+    thermal_pid_init_state(mut s)
+    let f1 = thermal_pid_step_core(mut s, 74_000, 100, 850_000, 2_450_000, 95)
+    ((f0 ^ f1) & 255).to_u8()
+}

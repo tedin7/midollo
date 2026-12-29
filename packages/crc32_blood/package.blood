@@ -1,0 +1,6 @@
+Package {
+    name: "crc32_blood"
+    ffi: Ffi {
+        symbols: ["blood_crc32*"]
+    }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "smart_zram_blood"
+    ffi: Ffi {
+        symbols: ["blood_smartzram_*"]
+    }
+}

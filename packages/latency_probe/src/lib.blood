@@ -1,0 +1,334 @@
+// kBlood-BPF Reference Plugin #1: In-Kernel Log2 Latency Histogram & Tail-Anomaly Detector
+//
+// Compile-time verified kernel extension for Linux 4.19.325 AArch64 (`vmlinux`):
+// - Zero heap allocations (`@budget(max_heap_allocs: 0)` verified in tests).
+// - Zero TLS (`@__blood_rt_tls`, `tpidr_el0`), zero `x18`, zero FP/NEON, zero libc/std.sys.
+// - Showcases top-level `const` thresholds, rich enums, `@repr(C)` structs, and real loops
+//   without Linux eBPF verifier unrolling limits or map boilerplate.
+
+pub const NUM_BUCKETS: u64 = 16
+pub const MAX_BUCKET_IDX: u64 = 15
+
+// Log2 bucket scale:
+//   bucket 0  : [0, 1024) ns          (< 1.024 us, upper bound = 1024 ns)
+//   bucket k  : [2^(k+9), 2^(k+10)) ns for k in 1..=14
+//   bucket 15 : [16_777_216, +inf) ns (>= 16.78 ms, overflow bucket)
+pub const BUCKET_BASE_SHIFT: u64 = 10
+pub const BUCKET_0_UPPER_NS: u64 = 1_024
+pub const BUCKET_15_BASE_UPPER_NS: u64 = 33_554_432
+
+// Tail-anomaly detection thresholds (top-level `const` — zero TLS via fixed tedin7/blood fork):
+// Flags an anomaly when `delta_ns > max(ema_ns * ANOMALY_EMA_MULT, ANOMALY_FLOOR_NS)`.
+pub const ANOMALY_EMA_MULT: u64 = 4
+pub const ANOMALY_FLOOR_NS: u64 = 100_000 // 100 us floor prevents false positives on sub-us noise
+
+// Integer EWMA smoothing factor: alpha = 1 / 2^EMA_SHIFT = 1 / 8.
+pub const EMA_SHIFT: u64 = 3
+pub const P99_PERCENTILE: u64 = 99
+pub const PERCENT_DENOM: u64 = 100
+pub const U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// Explicit anomaly classification enum (replaces ad-hoc integer flags internally).
+@derive(Copy, Eq)
+pub enum AnomalyVerdict {
+    Normal
+    TailSpike
+}
+
+// Flat C-ABI state matching:
+//   struct blood_ext_latency_state {
+//       uint64_t buckets[16];
+//       uint64_t total_events;
+//       uint64_t sum_ns;
+//       uint64_t min_ns;
+//       uint64_t max_ns;
+//       uint64_t p99_est_ns;
+//       uint64_t anomalies;
+//       uint64_t ema_ns;
+//   };
+// Total size: 23 * 8 = 184 bytes, 8-byte aligned, zero implicit padding.
+@repr(C) @derive(Copy)
+pub struct LatencyProbeState {
+    pub b0: u64
+    pub b1: u64
+    pub b2: u64
+    pub b3: u64
+    pub b4: u64
+    pub b5: u64
+    pub b6: u64
+    pub b7: u64
+    pub b8: u64
+    pub b9: u64
+    pub b10: u64
+    pub b11: u64
+    pub b12: u64
+    pub b13: u64
+    pub b14: u64
+    pub b15: u64
+    pub total_events: u64
+    pub sum_ns: u64
+    pub min_ns: u64
+    pub max_ns: u64
+    pub p99_est_ns: u64
+    pub anomalies: u64
+    pub ema_ns: u64
+}
+
+pub fn new_state() -> LatencyProbeState {
+    LatencyProbeState {
+        b0: 0,
+        b1: 0,
+        b2: 0,
+        b3: 0,
+        b4: 0,
+        b5: 0,
+        b6: 0,
+        b7: 0,
+        b8: 0,
+        b9: 0,
+        b10: 0,
+        b11: 0,
+        b12: 0,
+        b13: 0,
+        b14: 0,
+        b15: 0,
+        total_events: 0,
+        sum_ns: 0,
+        min_ns: 0,
+        max_ns: 0,
+        p99_est_ns: 0,
+        anomalies: 0,
+        ema_ns: 0,
+    }
+}
+
+fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b {
+        U64_MAX
+    } else {
+        a + b
+    }
+}
+
+fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        0
+    } else if a > U64_MAX / b {
+        U64_MAX
+    } else {
+        a * b
+    }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn verdict_to_u32(v: AnomalyVerdict) -> u32 {
+    match v {
+        .Normal => 0,
+        .TailSpike => 1,
+    }
+}
+
+// O(1) log2 bucket index in 0..=15 using hardware CLZ (`std.u64.leading_zeros`).
+pub fn latency_bucket_index(delta_ns: u64) -> u64 {
+    if delta_ns < BUCKET_0_UPPER_NS {
+        0
+    } else {
+        let lz = std.u64.leading_zeros(delta_ns)
+        let msb = 63 - lz
+        let raw_idx = msb - (BUCKET_BASE_SHIFT - 1)
+        if raw_idx > MAX_BUCKET_IDX {
+            MAX_BUCKET_IDX
+        } else {
+            raw_idx
+        }
+    }
+}
+
+pub fn get_bucket(st: LatencyProbeState, idx: u64) -> u64 {
+    match idx {
+        0 => st.b0,
+        1 => st.b1,
+        2 => st.b2,
+        3 => st.b3,
+        4 => st.b4,
+        5 => st.b5,
+        6 => st.b6,
+        7 => st.b7,
+        8 => st.b8,
+        9 => st.b9,
+        10 => st.b10,
+        11 => st.b11,
+        12 => st.b12,
+        13 => st.b13,
+        14 => st.b14,
+        _ => st.b15,
+    }
+}
+
+fn inc_bucket(mut st: LatencyProbeState, idx: u64) {
+    match idx {
+        0 => st.b0 = sat_add_u64(st.b0, 1),
+        1 => st.b1 = sat_add_u64(st.b1, 1),
+        2 => st.b2 = sat_add_u64(st.b2, 1),
+        3 => st.b3 = sat_add_u64(st.b3, 1),
+        4 => st.b4 = sat_add_u64(st.b4, 1),
+        5 => st.b5 = sat_add_u64(st.b5, 1),
+        6 => st.b6 = sat_add_u64(st.b6, 1),
+        7 => st.b7 = sat_add_u64(st.b7, 1),
+        8 => st.b8 = sat_add_u64(st.b8, 1),
+        9 => st.b9 = sat_add_u64(st.b9, 1),
+        10 => st.b10 = sat_add_u64(st.b10, 1),
+        11 => st.b11 = sat_add_u64(st.b11, 1),
+        12 => st.b12 = sat_add_u64(st.b12, 1),
+        13 => st.b13 = sat_add_u64(st.b13, 1),
+        14 => st.b14 = sat_add_u64(st.b14, 1),
+        _ => st.b15 = sat_add_u64(st.b15, 1),
+    }
+}
+
+pub fn bucket_upper_bound_ns(idx: u64, max_ns: u64) -> u64 {
+    if idx >= MAX_BUCKET_IDX {
+        max_u64(BUCKET_15_BASE_UPPER_NS, max_ns)
+    } else {
+        1 << (idx + BUCKET_BASE_SHIFT)
+    }
+}
+
+// Overflow-safe ceiling of (total * 99) / 100 for any u64 total > 0.
+fn p99_target_rank(total: u64) -> u64 {
+    let q = total / PERCENT_DENOM
+    let r = total % PERCENT_DENOM
+    let rem_ceil = (r * P99_PERCENTILE + (PERCENT_DENOM - 1)) / PERCENT_DENOM
+    q * P99_PERCENTILE + rem_ceil
+}
+
+// Overflow-safe integer EWMA step with alpha = 1/8 and nearest rounding.
+fn update_ema(prev_ema: u64, delta_ns: u64, is_first: bool) -> u64 {
+    if is_first {
+        delta_ns
+    } else if delta_ns >= prev_ema {
+        let diff = delta_ns - prev_ema
+        let step = (diff >> EMA_SHIFT) + ((diff >> (EMA_SHIFT - 1)) & 1)
+        sat_add_u64(prev_ema, step)
+    } else {
+        let diff = prev_ema - delta_ns
+        let step = (diff >> EMA_SHIFT) + ((diff >> (EMA_SHIFT - 1)) & 1)
+        if step >= prev_ema { 0 } else { prev_ema - step }
+    }
+}
+
+fn classify_anomaly(delta_ns: u64, ema_ns: u64) -> AnomalyVerdict {
+    let ema_thresh = sat_mul_u64(ema_ns, ANOMALY_EMA_MULT)
+    let threshold = max_u64(ema_thresh, ANOMALY_FLOOR_NS)
+    if delta_ns > threshold {
+        .TailSpike
+    } else {
+        .Normal
+    }
+}
+
+pub fn latency_init(mut st: LatencyProbeState) {
+    st.b0 = 0
+    st.b1 = 0
+    st.b2 = 0
+    st.b3 = 0
+    st.b4 = 0
+    st.b5 = 0
+    st.b6 = 0
+    st.b7 = 0
+    st.b8 = 0
+    st.b9 = 0
+    st.b10 = 0
+    st.b11 = 0
+    st.b12 = 0
+    st.b13 = 0
+    st.b14 = 0
+    st.b15 = 0
+    st.total_events = 0
+    st.sum_ns = 0
+    st.min_ns = 0
+    st.max_ns = 0
+    st.p99_est_ns = 0
+    st.anomalies = 0
+    st.ema_ns = 0
+}
+
+@export("blood_ext_latency_init")
+pub fn blood_ext_latency_init(mut st: LatencyProbeState) {
+    latency_init(mut st)
+}
+
+// Walks the 16 log2 buckets with a real loop to compute exact p99 upper bound in ns.
+pub fn latency_p99(st: LatencyProbeState) -> u64 {
+    if st.total_events == 0 {
+        return 0
+    }
+    let target = p99_target_rank(st.total_events)
+    loop (idx: u64 = 0, cum: u64 = 0) {
+        let next_cum = sat_add_u64(cum, get_bucket(st, idx))
+        if next_cum >= target || idx >= MAX_BUCKET_IDX {
+            break bucket_upper_bound_ns(idx, st.max_ns)
+        }
+        continue(idx + 1, next_cum)
+    }
+}
+
+@export("blood_ext_latency_p99")
+pub fn blood_ext_latency_p99(st: LatencyProbeState) -> u64 {
+    latency_p99(st)
+}
+
+pub fn latency_record(mut st: LatencyProbeState, delta_ns: u64) -> u32 {
+    let is_first = st.total_events == 0
+
+    // Evaluate tail anomaly against current baseline EMA before updating EMA.
+    let verdict = classify_anomaly(delta_ns, st.ema_ns)
+    let is_anom = verdict_to_u32(verdict)
+    if is_anom == 1 {
+        st.anomalies = sat_add_u64(st.anomalies, 1)
+    }
+
+    // Update log2 histogram bucket via CLZ.
+    let idx = latency_bucket_index(delta_ns)
+    inc_bucket(mut st, idx)
+
+    // Update aggregate counters & min/max.
+    st.total_events = sat_add_u64(st.total_events, 1)
+    st.sum_ns = sat_add_u64(st.sum_ns, delta_ns)
+    if is_first || delta_ns < st.min_ns {
+        st.min_ns = delta_ns
+    }
+    if delta_ns > st.max_ns {
+        st.max_ns = delta_ns
+    }
+
+    // Update integer EMA.
+    st.ema_ns = update_ema(st.ema_ns, delta_ns, is_first)
+
+    // Keep cached p99 estimate fresh (every event while warming up or on anomaly,
+    // and every 64 events on the hot path so 1M+ probes/sec stay single-digit ns).
+    if st.total_events <= 64 || (st.total_events & 63) == 0 || is_anom == 1 {
+        st.p99_est_ns = latency_p99(st)
+    }
+
+    is_anom
+}
+
+@export("blood_ext_latency_record")
+pub fn blood_ext_latency_record(mut st: LatencyProbeState, delta_ns: u64) -> u32 {
+    latency_record(mut st, delta_ns)
+}
+
+// Root entry point calling EVERY @export so `blood build main --release --emit ir`
+// retains all exported symbols after dead-code elimination.
+pub fn main() -> u8 {
+    let st = new_state()
+    blood_ext_latency_init(mut st)
+    let a1 = blood_ext_latency_record(mut st, 2_500)
+    let a2 = blood_ext_latency_record(mut st, 500_000)
+    let p99 = blood_ext_latency_p99(st)
+    ((a1.to_u64() + a2.to_u64() + p99) & 255).to_u8()
+}

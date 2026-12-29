@@ -1,0 +1,1127 @@
+// Standard raw LZ4 block compressor and memory-safe decompressor for Linux kernel space.
+// Zero heap allocations, zero floating-point/NEON, zero libc/std.sys dependencies, zero std.Unsafe.
+// Wire-compatible with Linux kernel `lib/lz4/lz4_compress.c` & `lz4_decompress.c` (ZRAM).
+
+priv const HASH_SIZE: u64 = 4096
+priv const HASH_MASK: u32 = 4095
+priv const HASH_PRIME: u32 = 2654435761
+priv const MINMATCH: u64 = 4
+priv const MFLIMIT: u64 = 12
+priv const LASTLITERALS: u64 = 5
+priv const MAX_DISTANCE: u64 = 65535
+priv const MAX_BLOCK_INPUT: u64 = 0x7E00_0000
+priv const MAX_I32: u64 = 0x7FFF_FFFF
+priv const SKIP_TRIGGER: u64 = 6
+priv const SPLAT_U8: u64 = 0x0101_0101_0101_0101
+priv const ALL_FF_U64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@inline(always)
+@overflow(wrap)
+priv fn hash4(v: u32) -> u64 {
+    (((v * HASH_PRIME) >> 20) & HASH_MASK).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ext_len_size(n: u64) -> u64 {
+    if n < 15 {
+        0
+    } else {
+        (n - 15) / 255 + 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_ext_len(mut dst: [u8], start: u64, n: u64) -> u64 {
+    let pos: u64 = start
+    let rem: u64 = n - 15
+    while rem >= 2040 {
+        std.bytes.store_u64_le_slice(mut dst, pos, ALL_FF_U64)
+        pos += 8
+        rem -= 2040
+    }
+    while rem >= 255 {
+        dst[pos] = 255
+        pos += 1
+        rem -= 255
+    }
+    dst[pos] = rem.to_u8()
+    pos + 1
+}
+
+/// Exact non-overlapping byte copy on equal-length slices using unaligned 64-bit GPR
+/// loads/stores (zero FP/NEON, zero over-read/write, zero bounds checks inside hot loop).
+@inline(always)
+@overflow(wrap)
+priv fn copy_slice_exact(mut d: [u8], s: [u8]) {
+    let n: u64 = if d.len() < s.len() { d.len() } else { s.len() }
+    if n == 0 {
+        return
+    }
+    if n >= 8 {
+        let i: u64 = 0
+        if n >= 64 {
+            let end64: u64 = n - 64
+            while i <= end64 {
+                let w0: u64 = std.bytes.load_u64_le(s, i)
+                let w1: u64 = std.bytes.load_u64_le(s, i + 8)
+                let w2: u64 = std.bytes.load_u64_le(s, i + 16)
+                let w3: u64 = std.bytes.load_u64_le(s, i + 24)
+                std.bytes.store_u64_le_slice(mut d, i, w0)
+                std.bytes.store_u64_le_slice(mut d, i + 8, w1)
+                std.bytes.store_u64_le_slice(mut d, i + 16, w2)
+                std.bytes.store_u64_le_slice(mut d, i + 24, w3)
+                let w4: u64 = std.bytes.load_u64_le(s, i + 32)
+                let w5: u64 = std.bytes.load_u64_le(s, i + 40)
+                let w6: u64 = std.bytes.load_u64_le(s, i + 48)
+                let w7: u64 = std.bytes.load_u64_le(s, i + 56)
+                std.bytes.store_u64_le_slice(mut d, i + 32, w4)
+                std.bytes.store_u64_le_slice(mut d, i + 40, w5)
+                std.bytes.store_u64_le_slice(mut d, i + 48, w6)
+                std.bytes.store_u64_le_slice(mut d, i + 56, w7)
+                i += 64
+            }
+        }
+        if n >= 32 && i <= n - 32 {
+            let w0: u64 = std.bytes.load_u64_le(s, i)
+            let w1: u64 = std.bytes.load_u64_le(s, i + 8)
+            let w2: u64 = std.bytes.load_u64_le(s, i + 16)
+            let w3: u64 = std.bytes.load_u64_le(s, i + 24)
+            std.bytes.store_u64_le_slice(mut d, i, w0)
+            std.bytes.store_u64_le_slice(mut d, i + 8, w1)
+            std.bytes.store_u64_le_slice(mut d, i + 16, w2)
+            std.bytes.store_u64_le_slice(mut d, i + 24, w3)
+            i += 32
+        }
+        if n >= 16 && i <= n - 16 {
+            let w0: u64 = std.bytes.load_u64_le(s, i)
+            let w1: u64 = std.bytes.load_u64_le(s, i + 8)
+            std.bytes.store_u64_le_slice(mut d, i, w0)
+            std.bytes.store_u64_le_slice(mut d, i + 8, w1)
+            i += 16
+        }
+        if i <= n - 8 {
+            let w0: u64 = std.bytes.load_u64_le(s, i)
+            std.bytes.store_u64_le_slice(mut d, i, w0)
+            i += 8
+        }
+        if i < n {
+            let tail: u64 = n - 8
+            let wt: u64 = std.bytes.load_u64_le(s, tail)
+            std.bytes.store_u64_le_slice(mut d, tail, wt)
+        }
+        return
+    }
+    if n >= 4 {
+        let w0: u32 = std.bytes.load_u32_le(s, 0)
+        let w1: u32 = std.bytes.load_u32_le(s, n - 4)
+        std.bytes.store_u32_le_slice(mut d, 0, w0)
+        std.bytes.store_u32_le_slice(mut d, n - 4, w1)
+        return
+    }
+    d[0] = s[0]
+    if n >= 2 {
+        d[1] = s[1]
+    }
+    if n == 3 {
+        d[2] = s[2]
+    }
+}
+
+/// Fast 32-byte unrolled 64-bit XOR + trailing-zero-byte match extension on slices.
+/// Zero bounds checks inside the hot loop (`a.len <= b.len` when sliced to `matchlimit`).
+@inline(always)
+@overflow(wrap)
+priv fn count_match_slices(a: [u8], b: [u8]) -> u64 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    if n >= 32 {
+        let end32: u64 = n - 32
+        while i <= end32 {
+            let d0: u64 = std.bytes.load_u64_le(a, i) ^ std.bytes.load_u64_le(b, i)
+            if d0 != 0 {
+                return i + (std.u64.trailing_zeros(d0) >> 3)
+            }
+            let d1: u64 = std.bytes.load_u64_le(a, i + 8) ^ std.bytes.load_u64_le(b, i + 8)
+            if d1 != 0 {
+                return i + 8 + (std.u64.trailing_zeros(d1) >> 3)
+            }
+            let d2: u64 = std.bytes.load_u64_le(a, i + 16) ^ std.bytes.load_u64_le(b, i + 16)
+            if d2 != 0 {
+                return i + 16 + (std.u64.trailing_zeros(d2) >> 3)
+            }
+            let d3: u64 = std.bytes.load_u64_le(a, i + 24) ^ std.bytes.load_u64_le(b, i + 24)
+            if d3 != 0 {
+                return i + 24 + (std.u64.trailing_zeros(d3) >> 3)
+            }
+            i += 32
+        }
+    }
+    if n >= 16 && i <= n - 16 {
+        let d0: u64 = std.bytes.load_u64_le(a, i) ^ std.bytes.load_u64_le(b, i)
+        if d0 != 0 {
+            return i + (std.u64.trailing_zeros(d0) >> 3)
+        }
+        let d1: u64 = std.bytes.load_u64_le(a, i + 8) ^ std.bytes.load_u64_le(b, i + 8)
+        if d1 != 0 {
+            return i + 8 + (std.u64.trailing_zeros(d1) >> 3)
+        }
+        i += 16
+    }
+    if n >= 8 && i <= n - 8 {
+        let d0: u64 = std.bytes.load_u64_le(a, i) ^ std.bytes.load_u64_le(b, i)
+        if d0 != 0 {
+            return i + (std.u64.trailing_zeros(d0) >> 3)
+        }
+        i += 8
+    }
+    if n >= 4 && i <= n - 4 {
+        if std.bytes.load_u32_le(a, i) == std.bytes.load_u32_le(b, i) {
+            i += 4
+        }
+    }
+    if n >= 2 && i <= n - 2 {
+        if a[i] == b[i] && a[i + 1] == b[i + 1] {
+            i += 2
+        }
+    }
+    if i < n && a[i] == b[i] {
+        i += 1
+    }
+    i
+}
+
+/// Fill slice `d` with repeated 64-bit pattern `pat` (valid for `offset == 1`).
+@inline(always)
+@overflow(wrap)
+priv fn fill_u64_pattern(mut d: [u8], pat: u64) {
+    let n: u64 = d.len()
+    if n >= 8 {
+        let i: u64 = 0
+        if n >= 64 {
+            let end64: u64 = n - 64
+            while i <= end64 {
+                std.bytes.store_u64_le_slice(mut d, i, pat)
+                std.bytes.store_u64_le_slice(mut d, i + 8, pat)
+                std.bytes.store_u64_le_slice(mut d, i + 16, pat)
+                std.bytes.store_u64_le_slice(mut d, i + 24, pat)
+                std.bytes.store_u64_le_slice(mut d, i + 32, pat)
+                std.bytes.store_u64_le_slice(mut d, i + 40, pat)
+                std.bytes.store_u64_le_slice(mut d, i + 48, pat)
+                std.bytes.store_u64_le_slice(mut d, i + 56, pat)
+                i += 64
+            }
+        }
+        if n >= 32 && i <= n - 32 {
+            std.bytes.store_u64_le_slice(mut d, i, pat)
+            std.bytes.store_u64_le_slice(mut d, i + 8, pat)
+            std.bytes.store_u64_le_slice(mut d, i + 16, pat)
+            std.bytes.store_u64_le_slice(mut d, i + 24, pat)
+            i += 32
+        }
+        if n >= 16 && i <= n - 16 {
+            std.bytes.store_u64_le_slice(mut d, i, pat)
+            std.bytes.store_u64_le_slice(mut d, i + 8, pat)
+            i += 16
+        }
+        if i <= n - 8 {
+            std.bytes.store_u64_le_slice(mut d, i, pat)
+            i += 8
+        }
+        if i < n {
+            std.bytes.store_u64_le_slice(mut d, n - 8, pat)
+        }
+        return
+    }
+    if n >= 4 {
+        let pat32: u32 = pat.to_u32()
+        std.bytes.store_u32_le_slice(mut d, 0, pat32)
+        std.bytes.store_u32_le_slice(mut d, n - 4, pat32)
+    }
+}
+
+/// Fill slice `out` with repeated 2-byte pattern (`offset == 2`).
+@inline(always)
+@overflow(wrap)
+priv fn fill_u16_pattern(mut out: [u8], pat: u64, p32: u32, p16: u16, b0: u8) {
+    let n: u64 = out.len()
+    let i: u64 = 0
+    if n >= 32 {
+        let end32: u64 = n - 32
+        while i <= end32 {
+            std.bytes.store_u64_le_slice(mut out, i, pat)
+            std.bytes.store_u64_le_slice(mut out, i + 8, pat)
+            std.bytes.store_u64_le_slice(mut out, i + 16, pat)
+            std.bytes.store_u64_le_slice(mut out, i + 24, pat)
+            i += 32
+        }
+    }
+    if n >= 8 {
+        let end8: u64 = n - 8
+        while i <= end8 {
+            std.bytes.store_u64_le_slice(mut out, i, pat)
+            i += 8
+        }
+    }
+    if n >= 4 && i <= n - 4 {
+        std.bytes.store_u32_le_slice(mut out, i, p32)
+        i += 4
+    }
+    if n >= 2 && i <= n - 2 {
+        std.bytes.store_u16_le_slice(mut out, i, p16)
+        i += 2
+    }
+    if i < n {
+        out[i] = b0
+    }
+}
+
+/// Fill slice `out` with repeated 4-byte pattern (`offset == 4`).
+@inline(always)
+@overflow(wrap)
+priv fn fill_u32_pattern(mut out: [u8], pat: u64, p32: u64) {
+    let n: u64 = out.len()
+    let i: u64 = 0
+    if n >= 32 {
+        let end32: u64 = n - 32
+        while i <= end32 {
+            std.bytes.store_u64_le_slice(mut out, i, pat)
+            std.bytes.store_u64_le_slice(mut out, i + 8, pat)
+            std.bytes.store_u64_le_slice(mut out, i + 16, pat)
+            std.bytes.store_u64_le_slice(mut out, i + 24, pat)
+            i += 32
+        }
+    }
+    if n >= 8 {
+        let end8: u64 = n - 8
+        while i <= end8 {
+            std.bytes.store_u64_le_slice(mut out, i, pat)
+            i += 8
+        }
+    }
+    if n >= 4 && i <= n - 4 {
+        std.bytes.store_u32_le_slice(mut out, i, p32.to_u32())
+        i += 4
+    }
+    if i < n {
+        let rem: u64 = n - i
+        let k: u64 = 0
+        while k < rem {
+            out[i + k] = ((p32 >> (k << 3)) & 0xFF).to_u8()
+            k += 1
+        }
+    }
+}
+
+/// Fast match copy supporting all offsets (`offset >= 1`) and overlapping RLE runs.
+@inline(always)
+@overflow(wrap)
+priv fn copy_match_fast(mut dst: [u8], dst_off: u64, offset: u64, len: u64) {
+    if offset == 0 || offset > dst_off || dst_off > dst.len() || len > dst.len() - dst_off || len < 4 {
+        return
+    }
+    let match_off: u64 = dst_off - offset
+
+    if offset >= 64 {
+        if len >= 8 {
+            let i: u64 = 0
+            if len >= 64 {
+                let end64: u64 = len - 64
+                while i <= end64 {
+                    let a0: u64 = std.bytes.load_u64_le(dst, match_off + i)
+                    let a1: u64 = std.bytes.load_u64_le(dst, match_off + i + 8)
+                    let a2: u64 = std.bytes.load_u64_le(dst, match_off + i + 16)
+                    let a3: u64 = std.bytes.load_u64_le(dst, match_off + i + 24)
+                    let a4: u64 = std.bytes.load_u64_le(dst, match_off + i + 32)
+                    let a5: u64 = std.bytes.load_u64_le(dst, match_off + i + 40)
+                    let a6: u64 = std.bytes.load_u64_le(dst, match_off + i + 48)
+                    let a7: u64 = std.bytes.load_u64_le(dst, match_off + i + 56)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i, a0)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 8, a1)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 16, a2)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 24, a3)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 32, a4)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 40, a5)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 48, a6)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 56, a7)
+                    i += 64
+                }
+            }
+            if len >= 32 && i <= len - 32 {
+                let a0: u64 = std.bytes.load_u64_le(dst, match_off + i)
+                let a1: u64 = std.bytes.load_u64_le(dst, match_off + i + 8)
+                let a2: u64 = std.bytes.load_u64_le(dst, match_off + i + 16)
+                let a3: u64 = std.bytes.load_u64_le(dst, match_off + i + 24)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i, a0)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i + 8, a1)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i + 16, a2)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i + 24, a3)
+                i += 32
+            }
+            if len >= 16 && i <= len - 16 {
+                let a0: u64 = std.bytes.load_u64_le(dst, match_off + i)
+                let a1: u64 = std.bytes.load_u64_le(dst, match_off + i + 8)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i, a0)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i + 8, a1)
+                i += 16
+            }
+            if i <= len - 8 {
+                let a0: u64 = std.bytes.load_u64_le(dst, match_off + i)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i, a0)
+                i += 8
+            }
+            if i < len {
+                let tail: u64 = len - 8
+                let wt: u64 = std.bytes.load_u64_le(dst, match_off + tail)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + tail, wt)
+            }
+            return
+        }
+        let w0: u32 = std.bytes.load_u32_le(dst, match_off)
+        let w1: u32 = std.bytes.load_u32_le(dst, match_off + len - 4)
+        std.bytes.store_u32_le_slice(mut dst, dst_off, w0)
+        std.bytes.store_u32_le_slice(mut dst, dst_off + len - 4, w1)
+        return
+    }
+
+    if offset >= 32 {
+        if len >= 8 {
+            let i: u64 = 0
+            if len >= 32 {
+                let end32: u64 = len - 32
+                while i <= end32 {
+                    let a0: u64 = std.bytes.load_u64_le(dst, match_off + i)
+                    let a1: u64 = std.bytes.load_u64_le(dst, match_off + i + 8)
+                    let a2: u64 = std.bytes.load_u64_le(dst, match_off + i + 16)
+                    let a3: u64 = std.bytes.load_u64_le(dst, match_off + i + 24)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i, a0)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 8, a1)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 16, a2)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 24, a3)
+                    i += 32
+                }
+            }
+            if len >= 16 && i <= len - 16 {
+                let a0: u64 = std.bytes.load_u64_le(dst, match_off + i)
+                let a1: u64 = std.bytes.load_u64_le(dst, match_off + i + 8)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i, a0)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i + 8, a1)
+                i += 16
+            }
+            if i <= len - 8 {
+                let a0: u64 = std.bytes.load_u64_le(dst, match_off + i)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i, a0)
+                i += 8
+            }
+            if i < len {
+                let tail: u64 = len - 8
+                let wt: u64 = std.bytes.load_u64_le(dst, match_off + tail)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + tail, wt)
+            }
+            return
+        }
+        let w0: u32 = std.bytes.load_u32_le(dst, match_off)
+        let w1: u32 = std.bytes.load_u32_le(dst, match_off + len - 4)
+        std.bytes.store_u32_le_slice(mut dst, dst_off, w0)
+        std.bytes.store_u32_le_slice(mut dst, dst_off + len - 4, w1)
+        return
+    }
+
+    if offset >= 16 {
+        if len >= 8 {
+            let i: u64 = 0
+            if len >= 32 {
+                let end32: u64 = len - 32
+                while i <= end32 {
+                    let a0: u64 = std.bytes.load_u64_le(dst, match_off + i)
+                    let a1: u64 = std.bytes.load_u64_le(dst, match_off + i + 8)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i, a0)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 8, a1)
+                    let b0: u64 = std.bytes.load_u64_le(dst, match_off + i + 16)
+                    let b1: u64 = std.bytes.load_u64_le(dst, match_off + i + 24)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 16, b0)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 24, b1)
+                    i += 32
+                }
+            }
+            if len >= 16 && i <= len - 16 {
+                let a0: u64 = std.bytes.load_u64_le(dst, match_off + i)
+                let a1: u64 = std.bytes.load_u64_le(dst, match_off + i + 8)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i, a0)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i + 8, a1)
+                i += 16
+            }
+            if i <= len - 8 {
+                let a0: u64 = std.bytes.load_u64_le(dst, match_off + i)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i, a0)
+                i += 8
+            }
+            if i < len {
+                let tail: u64 = len - 8
+                let wt: u64 = std.bytes.load_u64_le(dst, match_off + tail)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + tail, wt)
+            }
+            return
+        }
+        let w0: u32 = std.bytes.load_u32_le(dst, match_off)
+        let w1: u32 = std.bytes.load_u32_le(dst, match_off + len - 4)
+        std.bytes.store_u32_le_slice(mut dst, dst_off, w0)
+        std.bytes.store_u32_le_slice(mut dst, dst_off + len - 4, w1)
+        return
+    }
+
+    if offset == 8 {
+        if len >= 8 {
+            let pat: u64 = std.bytes.load_u64_le(dst, match_off)
+            let i: u64 = 0
+            if len >= 64 {
+                let end64: u64 = len - 64
+                while i <= end64 {
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i, pat)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 8, pat)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 16, pat)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 24, pat)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 32, pat)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 40, pat)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 48, pat)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 56, pat)
+                    i += 64
+                }
+            }
+            let end8: u64 = len - 8
+            while i <= end8 {
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i, pat)
+                i += 8
+            }
+            if i < len {
+                let tail: u64 = len - 8
+                let wt: u64 = std.bytes.load_u64_le(dst, match_off + tail)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + tail, wt)
+            }
+            return
+        }
+        let w0: u32 = std.bytes.load_u32_le(dst, match_off)
+        let w1: u32 = std.bytes.load_u32_le(dst, match_off + len - 4)
+        std.bytes.store_u32_le_slice(mut dst, dst_off, w0)
+        std.bytes.store_u32_le_slice(mut dst, dst_off + len - 4, w1)
+        return
+    }
+
+    if offset > 8 {
+        if len >= 8 {
+            let i: u64 = 0
+            if len >= 16 {
+                let end16: u64 = len - 16
+                while i <= end16 {
+                    let w0: u64 = std.bytes.load_u64_le(dst, match_off + i)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i, w0)
+                    let w1: u64 = std.bytes.load_u64_le(dst, match_off + i + 8)
+                    std.bytes.store_u64_le_slice(mut dst, dst_off + i + 8, w1)
+                    i += 16
+                }
+            }
+            if i <= len - 8 {
+                let w0: u64 = std.bytes.load_u64_le(dst, match_off + i)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + i, w0)
+                i += 8
+            }
+            if i < len {
+                let tail: u64 = len - 8
+                let wt: u64 = std.bytes.load_u64_le(dst, match_off + tail)
+                std.bytes.store_u64_le_slice(mut dst, dst_off + tail, wt)
+            }
+            return
+        }
+        let w0: u32 = std.bytes.load_u32_le(dst, match_off)
+        let w1: u32 = std.bytes.load_u32_le(dst, match_off + len - 4)
+        std.bytes.store_u32_le_slice(mut dst, dst_off, w0)
+        std.bytes.store_u32_le_slice(mut dst, dst_off + len - 4, w1)
+        return
+    }
+
+    if offset == 1 {
+        let pat: u64 = dst[match_off].to_u64() * SPLAT_U8
+        fill_u64_pattern(mut dst[dst_off..dst_off + len], pat)
+        return
+    }
+
+    if offset == 2 {
+        let b0: u64 = dst[match_off].to_u64()
+        let b1: u64 = dst[match_off + 1].to_u64()
+        let p16: u64 = b0 | (b1 << 8)
+        let p32: u64 = p16 | (p16 << 16)
+        let pat: u64 = p32 | (p32 << 32)
+        fill_u16_pattern(mut dst[dst_off..dst_off + len], pat, p32.to_u32(), p16.to_u16(), b0.to_u8())
+        return
+    }
+
+    if offset == 4 {
+        let p32: u64 = std.bytes.load_u32_le(dst, match_off).to_u64()
+        let pat: u64 = p32 | (p32 << 32)
+        fill_u32_pattern(mut dst[dst_off..dst_off + len], pat, p32)
+        return
+    }
+
+    // Remaining small periods: offset in {3, 5, 6, 7}.
+    let written: u64 = 0
+    let eff_off: u64 = offset
+    while eff_off < 8 && written < len {
+        let k: u64 = 0
+        while k < eff_off && written < len {
+            dst[dst_off + written] = dst[dst_off + written - eff_off]
+            written += 1
+            k += 1
+        }
+        eff_off += eff_off
+    }
+    if len >= 8 {
+        let end8: u64 = len - 8
+        while written <= end8 {
+            let w: u64 = std.bytes.load_u64_le(dst, dst_off + written - eff_off)
+            std.bytes.store_u64_le_slice(mut dst, dst_off + written, w)
+            written += 8
+        }
+    }
+    while written < len {
+        dst[dst_off + written] = dst[dst_off + written - eff_off]
+        written += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn emit_last_literals(
+    src: [u8], anchor: u64, src_len: u64, mut dst: [u8], out_pos: u64,
+) -> i32 {
+    let dst_len: u64 = dst.len()
+    let last_run: u64 = src_len - anchor
+    let ext: u64 = ext_len_size(last_run)
+    let needed: u64 = 1 + ext + last_run
+    if needed > dst_len - out_pos {
+        return -1
+    }
+    let pos: u64 = out_pos
+    if last_run >= 15 {
+        dst[pos] = 0xF0
+        pos = write_ext_len(mut dst, pos + 1, last_run)
+    } else {
+        dst[pos] = (last_run << 4).to_u8()
+        pos += 1
+    }
+    copy_slice_exact(mut dst[pos..pos + last_run], src[anchor..anchor + last_run])
+    pos += last_run
+    if pos > MAX_I32 {
+        return -1
+    }
+    pos.to_i32()
+}
+
+/// Fast path for blocks <= 65536 bytes (all 4 KB ZRAM pages and small blocks).
+/// Every stored `u16` hash entry is an exact index `< ip` with `offset = ip - cand <= 65535`.
+@overflow(wrap)
+priv fn compress_block_64k(src: [u8], mut dst: [u8], mut ht: [u16]) -> i32 {
+    let src_len: u64 = src.len()
+    let dst_len: u64 = dst.len()
+    if src_len < 13 || src_len > 65536 || ht.len() < HASH_SIZE {
+        return -1
+    }
+
+    // Zero the 4096-entry hash table for deterministic compression across calls.
+    let z: u64 = 0
+    while z < HASH_SIZE {
+        ht[z] = 0
+        z += 1
+    }
+
+    let mflimit: u64 = src_len - MFLIMIT
+    let matchlimit: u64 = src_len - LASTLITERALS
+
+    // Seed hash table with position 0.
+    ht[hash4(std.bytes.load_u32_le(src, 0))] = 0
+
+    let anchor: u64 = 0
+    let out_pos: u64 = 0
+    let ip: u64 = 1
+    let search_match_nb: u64 = 1 << SKIP_TRIGGER
+
+    while ip <= mflimit {
+        let cur_val: u32 = std.bytes.load_u32_le(src, ip)
+        let h: u64 = hash4(cur_val)
+        let cand: u64 = ht[h].to_u64()
+        ht[h] = ip.to_u16()
+
+        if cand >= ip || std.bytes.load_u32_le(src, cand) != cur_val {
+            let step: u64 = search_match_nb >> SKIP_TRIGGER
+            search_match_nb += 1
+            ip += step
+            continue
+        }
+
+        // Extend match backward into pending literals when possible.
+        while ip > anchor && cand > 0 && src[ip - 1] == src[cand - 1] {
+            ip -= 1
+            cand -= 1
+        }
+
+        // Extend match forward using 16-byte unrolled 64-bit XOR + trailing-zero-byte count.
+        let extra: u64 = count_match_slices(
+            src[ip + MINMATCH..matchlimit],
+            src[cand + MINMATCH..matchlimit],
+        )
+        let m_ip: u64 = ip + MINMATCH + extra
+
+        let lit_len: u64 = ip - anchor
+        let ml_code: u64 = extra
+        let offset: u64 = ip - cand
+
+        if lit_len < 15 && ml_code < 15 && dst_len >= 24 && out_pos <= dst_len - 24 && anchor <= src_len - 16 {
+            dst[out_pos] = ((lit_len << 4) | ml_code).to_u8()
+            out_pos += 1
+            let w0: u64 = std.bytes.load_u64_le(src, anchor)
+            let w1: u64 = std.bytes.load_u64_le(src, anchor + 8)
+            std.bytes.store_u64_le_slice(mut dst, out_pos, w0)
+            std.bytes.store_u64_le_slice(mut dst, out_pos + 8, w1)
+            out_pos += lit_len
+            std.bytes.store_u16_le_slice(mut dst, out_pos, offset.to_u16())
+            out_pos += 2
+        } else {
+            let lit_ext: u64 = ext_len_size(lit_len)
+            let ml_ext: u64 = ext_len_size(ml_code)
+            let seq_needed: u64 = 1 + lit_ext + lit_len + 2 + ml_ext
+            if seq_needed > dst_len - out_pos {
+                return -1
+            }
+
+            let lit_tok: u64 = if lit_len >= 15 { 15 } else { lit_len }
+            let ml_tok: u64 = if ml_code >= 15 { 15 } else { ml_code }
+            dst[out_pos] = ((lit_tok << 4) | ml_tok).to_u8()
+            out_pos += 1
+
+            if lit_len >= 15 {
+                out_pos = write_ext_len(mut dst, out_pos, lit_len)
+            }
+
+            copy_slice_exact(mut dst[out_pos..out_pos + lit_len], src[anchor..anchor + lit_len])
+            out_pos += lit_len
+
+            std.bytes.store_u16_le_slice(mut dst, out_pos, offset.to_u16())
+            out_pos += 2
+
+            if ml_code >= 15 {
+                out_pos = write_ext_len(mut dst, out_pos, ml_code)
+            }
+        }
+
+        ip = m_ip
+        anchor = ip
+
+        if ip > mflimit {
+            break
+        }
+
+        // Re-index ip - 2 (standard LZ4 lookback update) and reset skip acceleration.
+        ht[hash4(std.bytes.load_u32_le(src, ip - 2))] = (ip - 2).to_u16()
+        search_match_nb = 1 << SKIP_TRIGGER
+    }
+
+    emit_last_literals(src, anchor, src_len, mut dst, out_pos)
+}
+
+/// General path for blocks > 65536 bytes (up to MAX_BLOCK_INPUT).
+@cold
+@overflow(wrap)
+priv fn compress_block_large(src: [u8], mut dst: [u8], mut ht: [u16]) -> i32 {
+    let src_len: u64 = src.len()
+    let dst_len: u64 = dst.len()
+    if src_len < 13 || ht.len() < HASH_SIZE {
+        return -1
+    }
+
+    let z: u64 = 0
+    while z < HASH_SIZE {
+        ht[z] = 0
+        z += 1
+    }
+
+    let mflimit: u64 = src_len - MFLIMIT
+    let matchlimit: u64 = src_len - LASTLITERALS
+
+    ht[hash4(std.bytes.load_u32_le(src, 0))] = 0
+
+    let anchor: u64 = 0
+    let out_pos: u64 = 0
+    let ip: u64 = 1
+    let search_match_nb: u64 = 1 << SKIP_TRIGGER
+
+    while ip <= mflimit {
+        let cur_val: u32 = std.bytes.load_u32_le(src, ip)
+        let h: u64 = hash4(cur_val)
+        let stored: u64 = ht[h].to_u64()
+        ht[h] = (ip & 0xFFFF).to_u16()
+
+        let delta: u64 = (ip - stored) & 0xFFFF
+        let matched: bool = if delta >= 1 && delta <= ip && delta <= MAX_DISTANCE {
+            std.bytes.load_u32_le(src, ip - delta) == cur_val
+        } else {
+            false
+        }
+
+        if !matched {
+            let step: u64 = search_match_nb >> SKIP_TRIGGER
+            search_match_nb += 1
+            ip += step
+            continue
+        }
+
+        let cand: u64 = ip - delta
+
+        while ip > anchor && cand > 0 && src[ip - 1] == src[cand - 1] {
+            ip -= 1
+            cand -= 1
+        }
+
+        let extra: u64 = count_match_slices(
+            src[ip + MINMATCH..matchlimit],
+            src[cand + MINMATCH..matchlimit],
+        )
+        let m_ip: u64 = ip + MINMATCH + extra
+
+        let lit_len: u64 = ip - anchor
+        let ml_code: u64 = extra
+        let offset: u64 = ip - cand
+
+        let lit_ext: u64 = ext_len_size(lit_len)
+        let ml_ext: u64 = ext_len_size(ml_code)
+        let seq_needed: u64 = 1 + lit_ext + lit_len + 2 + ml_ext
+        if seq_needed > dst_len - out_pos {
+            return -1
+        }
+
+        let lit_tok: u64 = if lit_len >= 15 { 15 } else { lit_len }
+        let ml_tok: u64 = if ml_code >= 15 { 15 } else { ml_code }
+        dst[out_pos] = ((lit_tok << 4) | ml_tok).to_u8()
+        out_pos += 1
+
+        if lit_len >= 15 {
+            out_pos = write_ext_len(mut dst, out_pos, lit_len)
+        }
+
+        copy_slice_exact(mut dst[out_pos..out_pos + lit_len], src[anchor..anchor + lit_len])
+        out_pos += lit_len
+
+        std.bytes.store_u16_le_slice(mut dst, out_pos, offset.to_u16())
+        out_pos += 2
+
+        if ml_code >= 15 {
+            out_pos = write_ext_len(mut dst, out_pos, ml_code)
+        }
+
+        ip = m_ip
+        anchor = ip
+
+        if ip > mflimit {
+            break
+        }
+
+        ht[hash4(std.bytes.load_u32_le(src, ip - 2))] = ((ip - 2) & 0xFFFF).to_u16()
+        search_match_nb = 1 << SKIP_TRIGGER
+    }
+
+    emit_last_literals(src, anchor, src_len, mut dst, out_pos)
+}
+
+/// Internal pure-Blood compressor called by `@c_fn("blood_lz4_compress")` and tests.
+@overflow(wrap)
+pub fn compress_block(src: [u8], mut dst: [u8], mut hash_tbl: [u16]) -> i32 {
+    if hash_tbl.len() < HASH_SIZE {
+        return -1
+    }
+    let src_len: u64 = src.len()
+    let dst_len: u64 = dst.len()
+    if src_len > MAX_BLOCK_INPUT {
+        return -1
+    }
+    if src_len == 0 {
+        if dst_len < 1 {
+            return -1
+        }
+        dst[0] = 0
+        return 1
+    }
+    if src_len < MFLIMIT + 1 {
+        return emit_last_literals(src, 0, src_len, mut dst, 0)
+    }
+
+    if src_len <= 65536 {
+        compress_block_64k(src, mut dst, mut hash_tbl[0..HASH_SIZE])
+    } else {
+        compress_block_large(src, mut dst, mut hash_tbl[0..HASH_SIZE])
+    }
+}
+
+/// Compresses `src` into standard raw LZ4 block format in `dst` using caller-supplied
+/// `hash_tbl` (must have length >= 4096 `u16` entries = 8 KB, zero heap allocations).
+/// Returns compressed byte length >= 0, or -1 if `dst` is too small or inputs are invalid.
+///
+/// Uses `@c_fn(..., signal_safe: true)` instead of `@export(...)` because `@export` emits
+/// `thread_local(initialexec) @__blood_rt_tls` (`mrs x, tpidr_el0` + `R_AARCH64_TLSLE_*`
+/// relocations) and `@__blood_export_enter`/`leave`, which cannot link into Linux `vmlinux`
+/// and would fault in EL1 kernel threads (`tpidr_el0 == 0`).
+@c_fn("blood_lz4_compress", signal_safe: true)
+pub fn blood_lz4_compress(src: [u8], mut dst: [u8], mut hash_tbl: [u16]) -> i32 {
+    compress_block(src, mut dst, mut hash_tbl)
+}
+
+/// Internal pure-Blood decompressor called by `@c_fn("blood_lz4_decompress")` and tests.
+@overflow(wrap)
+pub fn decompress_block(src: [u8], mut dst: [u8]) -> i32 {
+    let src_len: u64 = src.len()
+    let dst_len: u64 = dst.len()
+    if src_len == 0 {
+        return -1
+    }
+
+    let in_pos: u64 = 0
+    let out_pos: u64 = 0
+
+    // Fast path: wild-copy 16B literals & up-to-18B matches when ample slack remains.
+    if src_len >= 18 && dst_len >= 40 {
+        let src_fast: u64 = src_len - 18
+        let dst_fast: u64 = dst_len - 40
+
+        while in_pos <= src_fast && out_pos <= dst_fast {
+            let token: u64 = src[in_pos].to_u64()
+            let p_in: u64 = in_pos + 1
+            let lit_len: u64 = token >> 4
+            let ml_nibble: u64 = token & 15
+
+            if lit_len < 15 {
+                // Fast literal wild copy (16B) + offset load from a single 16B view (zero bounds checks).
+                let s16 = src[p_in..p_in + 16]
+                let lw0: u64 = std.bytes.load_u64_le(s16, 0)
+                let lw1: u64 = std.bytes.load_u64_le(s16, 8)
+                std.bytes.store_u64_le_slice(mut dst, out_pos, lw0)
+                std.bytes.store_u64_le_slice(mut dst, out_pos + 8, lw1)
+                let offset: u64 = std.bytes.load_u16_le(s16, lit_len).to_u64()
+                in_pos = p_in + lit_len + 2
+                out_pos += lit_len
+                if offset == 0 || offset > out_pos {
+                    return -1
+                }
+
+                if ml_nibble < 15 && offset >= 8 && out_pos <= dst_len - 24 {
+                    // Fast match wild copy (16B or 24B): provably in bounds.
+                    let match_len: u64 = ml_nibble + MINMATCH
+                    let match_off: u64 = out_pos - offset
+                    let mw0: u64 = std.bytes.load_u64_le(dst, match_off)
+                    std.bytes.store_u64_le_slice(mut dst, out_pos, mw0)
+                    let mw1: u64 = std.bytes.load_u64_le(dst, match_off + 8)
+                    std.bytes.store_u64_le_slice(mut dst, out_pos + 8, mw1)
+                    if match_len > 16 {
+                        let mw2: u64 = std.bytes.load_u64_le(dst, match_off + 16)
+                        std.bytes.store_u64_le_slice(mut dst, out_pos + 16, mw2)
+                    }
+                    out_pos += match_len
+                    continue
+                }
+
+                // Long match or small offset (< 8) after short literal.
+                let match_len: u64 = ml_nibble + MINMATCH
+                if ml_nibble == 15 {
+                    while true {
+                        if in_pos >= src_len {
+                            return -1
+                        }
+                        let b: u64 = src[in_pos].to_u64()
+                        in_pos += 1
+                        let rem_dst: u64 = dst_len - out_pos
+                        if b > rem_dst || match_len > rem_dst - b {
+                            return -1
+                        }
+                        match_len += b
+                        if b != 255 {
+                            break
+                        }
+                    }
+                }
+                if match_len > dst_len - out_pos {
+                    return -1
+                }
+                copy_match_fast(mut dst, out_pos, offset, match_len)
+                out_pos += match_len
+                continue
+            }
+
+            // Long literal (`lit_len == 15`) inside fast loop.
+            in_pos = p_in
+            while true {
+                if in_pos >= src_len {
+                    return -1
+                }
+                let b: u64 = src[in_pos].to_u64()
+                in_pos += 1
+                let rem_dst: u64 = dst_len - out_pos
+                if b > rem_dst || lit_len > rem_dst - b {
+                    return -1
+                }
+                lit_len += b
+                if b != 255 {
+                    break
+                }
+            }
+            if lit_len > src_len - in_pos || lit_len > dst_len - out_pos {
+                return -1
+            }
+            copy_slice_exact(mut dst[out_pos..out_pos + lit_len], src[in_pos..in_pos + lit_len])
+            in_pos += lit_len
+            out_pos += lit_len
+            if in_pos == src_len {
+                if out_pos > MAX_I32 {
+                    return -1
+                }
+                return out_pos.to_i32()
+            }
+            if src_len - in_pos < 2 {
+                return -1
+            }
+            let offset: u64 = std.bytes.load_u16_le(src, in_pos).to_u64()
+            in_pos += 2
+            if offset == 0 || offset > out_pos {
+                return -1
+            }
+            let match_len: u64 = ml_nibble + MINMATCH
+            if ml_nibble == 15 {
+                while true {
+                    if in_pos >= src_len {
+                        return -1
+                    }
+                    let b: u64 = src[in_pos].to_u64()
+                    in_pos += 1
+                    let rem_dst: u64 = dst_len - out_pos
+                    if b > rem_dst || match_len > rem_dst - b {
+                        return -1
+                    }
+                    match_len += b
+                    if b != 255 {
+                        break
+                    }
+                }
+            }
+            if match_len > dst_len - out_pos {
+                return -1
+            }
+            copy_match_fast(mut dst, out_pos, offset, match_len)
+            out_pos += match_len
+        }
+    }
+
+    // Exact tail loop (handles final sequences and small buffers with zero over-read/write).
+    while true {
+        if in_pos >= src_len {
+            return -1
+        }
+
+        let token: u64 = src[in_pos].to_u64()
+        in_pos += 1
+
+        let lit_len: u64 = token >> 4
+        if lit_len == 15 {
+            while true {
+                if in_pos >= src_len {
+                    return -1
+                }
+                let b: u64 = src[in_pos].to_u64()
+                in_pos += 1
+                let rem_dst: u64 = dst_len - out_pos
+                if b > rem_dst || lit_len > rem_dst - b {
+                    return -1
+                }
+                lit_len += b
+                if b != 255 {
+                    break
+                }
+            }
+        }
+
+        if lit_len > src_len - in_pos || lit_len > dst_len - out_pos {
+            return -1
+        }
+        copy_slice_exact(mut dst[out_pos..out_pos + lit_len], src[in_pos..in_pos + lit_len])
+        in_pos += lit_len
+        out_pos += lit_len
+
+        if in_pos == src_len {
+            if out_pos > MAX_I32 {
+                return -1
+            }
+            return out_pos.to_i32()
+        }
+
+        if src_len - in_pos < 2 {
+            return -1
+        }
+        let offset: u64 = std.bytes.load_u16_le(src, in_pos).to_u64()
+        in_pos += 2
+        if offset == 0 || offset > out_pos {
+            return -1
+        }
+
+        let ml_nibble: u64 = token & 15
+        let match_len: u64 = ml_nibble + MINMATCH
+        if ml_nibble == 15 {
+            while true {
+                if in_pos >= src_len {
+                    return -1
+                }
+                let b: u64 = src[in_pos].to_u64()
+                in_pos += 1
+                let rem_dst: u64 = dst_len - out_pos
+                if b > rem_dst || match_len > rem_dst - b {
+                    return -1
+                }
+                match_len += b
+                if b != 255 {
+                    break
+                }
+            }
+        }
+
+        if match_len > dst_len - out_pos {
+            return -1
+        }
+        copy_match_fast(mut dst, out_pos, offset, match_len)
+        out_pos += match_len
+    }
+
+    -1
+}
+
+/// Memory-safe standard raw LZ4 block decompressor.
+/// Handles overlapping RLE matches (`offset < match_len`), rejects truncated/corrupt streams,
+/// `offset == 0`, `offset > out_pos`, and output buffer overflow with `-1` (never traps/OOB).
+/// Uses `@c_fn(..., signal_safe: true)` for zero-TLS, freestanding EL1 kernel compatibility.
+@c_fn("blood_lz4_decompress", signal_safe: true)
+pub fn blood_lz4_decompress(src: [u8], mut dst: [u8]) -> i32 {
+    decompress_block(src, mut dst)
+}
+
+/// Entry point referencing both `@c_fn` symbols so tree-shaking retains them in `--emit ir`.
+pub fn main() -> u8 {
+    let src = [0x41u8; 64]
+    let cmp = [0u8; 128]
+    let dec = [0u8; 64]
+    let hash_tbl = [0u16; 4096]
+    let clen = blood_lz4_compress(src, mut cmp, mut hash_tbl)
+    if clen <= 0 {
+        return 1
+    }
+    let dlen = blood_lz4_decompress(cmp[0..clen.to_u64()], mut dec)
+    if dlen != 64 {
+        return 2
+    }
+    if dec[0] != 0x41 || dec[63] != 0x41 {
+        return 3
+    }
+    0
+}

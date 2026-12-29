@@ -1,0 +1,261 @@
+priv fn sha256_oneshot(msg: [u8], mut out_h: [u32]) {
+    sha256_init_state(mut out_h)
+    let len = msg.len()
+    let full_bytes = (len >> 6) << 6
+    if full_bytes > 0 {
+        let _ = sha256_transform_blocks(mut out_h, msg[0..full_bytes])
+    }
+
+    // FIPS 180-4 padding: append 0x80, zero pad, 64-bit big-endian bit length
+    let rem = len - full_bytes
+    let pad_len: u64 = if rem < 56 { 64 } else { 128 }
+    let pad: Vec<u8> = Vec.with_capacity(pad_len)
+    for i in 0..rem {
+        pad.push(msg[full_bytes + i])
+    }
+    pad.push(0x80)
+    while pad.len() < pad_len - 8 {
+        pad.push(0)
+    }
+    let bit_len = len * 8
+    pad.push(((bit_len >> 56) & 0xff).to_u8())
+    pad.push(((bit_len >> 48) & 0xff).to_u8())
+    pad.push(((bit_len >> 40) & 0xff).to_u8())
+    pad.push(((bit_len >> 32) & 0xff).to_u8())
+    pad.push(((bit_len >> 24) & 0xff).to_u8())
+    pad.push(((bit_len >> 16) & 0xff).to_u8())
+    pad.push(((bit_len >> 8) & 0xff).to_u8())
+    pad.push((bit_len & 0xff).to_u8())
+
+    let blocks_done = sha256_transform_blocks(mut out_h, pad.view_of())
+    assert blocks_done == (pad_len >> 6)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_sha256_zero_alloc(mut h: [u32], blocks: [u8]) -> u64 {
+    sha256_init_state(mut h)
+    sha256_transform_blocks(mut h, blocks)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_nf_zero_alloc(pkt: [u8], mut st: BloodNfStats) -> u32 {
+    nf_inspect_ipv4_pkt(pkt, mut st)
+}
+
+priv fn zero_stats(blocked: u16) -> BloodNfStats {
+    BloodNfStats {
+        total_pkts: 0,
+        tcp_pkts: 0,
+        udp_pkts: 0,
+        icmp_pkts: 0,
+        dns_pkts: 0,
+        malformed_pkts: 0,
+        dropped_pkts: 0,
+        total_bytes: 0,
+        blocked_dport: blocked,
+        _pad0: 0,
+        _pad1: 0,
+    }
+}
+
+priv fn make_ipv4_pkt(v_ihl: u8, proto: u8, sport: u16, dport: u16, total_len: u64) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity(total_len)
+    for _ in 0..total_len {
+        p.push(0)
+    }
+    if total_len >= 1 {
+        p[0] = v_ihl
+    }
+    if total_len >= 10 {
+        p[9] = proto
+    }
+    let hdr_len = (v_ihl & 0x0f).to_u64() * 4
+    if hdr_len >= 20 && hdr_len + 4 <= total_len {
+        p[hdr_len] = ((sport >> 8) & 0xff).to_u8()
+        p[hdr_len + 1] = (sport & 0xff).to_u8()
+        p[hdr_len + 2] = ((dport >> 8) & 0xff).to_u8()
+        p[hdr_len + 3] = (dport & 0xff).to_u8()
+    }
+    p
+}
+
+test "sha256 nist empty string" {
+    let h: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let empty: Vec<u8> = []
+    sha256_oneshot(empty.view_of(), mut h.items.slice_mut(0, 8))
+    // e3b0c442 98fc1c14 9afbf4c8 996fb924 27ae41e4 649b934c a495991b 7852b855
+    assert h[0] == 0xe3b0c442
+    assert h[1] == 0x98fc1c14
+    assert h[2] == 0x9afbf4c8
+    assert h[3] == 0x996fb924
+    assert h[4] == 0x27ae41e4
+    assert h[5] == 0x649b934c
+    assert h[6] == 0xa495991b
+    assert h[7] == 0x7852b855
+}
+
+test "sha256 nist abc" {
+    let h: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let msg: Vec<u8> = std.bytes.of_str("abc")
+    sha256_oneshot(msg.view_of(), mut h.items.slice_mut(0, 8))
+    // ba7816bf 8f01cfea 414140de 5dae2223 b00361a3 96177a9c b410ff61 f20015ad
+    assert h[0] == 0xba7816bf
+    assert h[1] == 0x8f01cfea
+    assert h[2] == 0x414140de
+    assert h[3] == 0x5dae2223
+    assert h[4] == 0xb00361a3
+    assert h[5] == 0x96177a9c
+    assert h[6] == 0xb410ff61
+    assert h[7] == 0xf20015ad
+}
+
+test "sha256 nist two-block vector" {
+    let h: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let msg: Vec<u8> = std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    sha256_oneshot(msg.view_of(), mut h.items.slice_mut(0, 8))
+    // 248d6a61 d20638b8 e5c02693 0c3e6039 a33ce459 64ff2167 f6ecedd4 19db06c1
+    assert h[0] == 0x248d6a61
+    assert h[1] == 0xd20638b8
+    assert h[2] == 0xe5c02693
+    assert h[3] == 0x0c3e6039
+    assert h[4] == 0xa33ce459
+    assert h[5] == 0x64ff2167
+    assert h[6] == 0xf6ecedd4
+    assert h[7] == 0x19db06c1
+}
+
+test "sha256 256kb zeros" {
+    let h: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let zeros: Vec<u8> = Vec.with_capacity(262144)
+    for _ in 0..262144 {
+        zeros.push(0)
+    }
+    sha256_oneshot(zeros.view_of(), mut h.items.slice_mut(0, 8))
+    // 8a39d2ab d3999ab7 3c34db24 76849cdd f303ce38 9b358268 50f9a700 589b4a90
+    assert h[0] == 0x8a39d2ab
+    assert h[1] == 0xd3999ab7
+    assert h[2] == 0x3c34db24
+    assert h[3] == 0x76849cdd
+    assert h[4] == 0xf303ce38
+    assert h[5] == 0x9b358268
+    assert h[6] == 0x50f9a700
+    assert h[7] == 0x589b4a90
+}
+
+test "sha256 zero heap allocations budget and short state safety" {
+    let h: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let block: Vec<u8> = Vec.with_capacity(64)
+    block.push(0x80)
+    for _ in 1..64 {
+        block.push(0)
+    }
+    let blocks = run_sha256_zero_alloc(mut h.items.slice_mut(0, 8), block.view_of())
+    assert blocks == 1
+    assert h[0] == 0xe3b0c442
+    assert h[7] == 0x7852b855
+
+    // Short h slice (< 8 words) must safely return 0 without trapping
+    let short_h: Vec<u32> = [1, 2, 3]
+    blood_sha256_init(mut short_h.items.slice_mut(0, 3))
+    let z = blood_sha256_transform(mut short_h.items.slice_mut(0, 3), block.view_of())
+    assert z == 0
+    assert short_h[0] == 1
+
+    // Exercise @export entrypoints directly in test body
+    let h2: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0]
+    blood_sha256_init(mut h2.items.slice_mut(0, 8))
+    let b2 = blood_sha256_transform(mut h2.items.slice_mut(0, 8), block.view_of())
+    assert b2 == 1
+    assert h2[0] == 0xe3b0c442
+    assert h2[7] == 0x7852b855
+    let st2 = zero_stats(80)
+    let tcp80 = make_ipv4_pkt(0x45, 6, 1234, 80, 40)
+    assert blood_nf_inspect_ipv4(tcp80.view_of(), mut st2) == 0
+    assert st2.dropped_pkts == 1
+}
+
+test "nf valid tcp udp dns icmp and blocked port" {
+    let st = zero_stats(4444)
+
+    // Valid TCP/80
+    let tcp80 = make_ipv4_pkt(0x45, 6, 51234, 80, 40)
+    let v1 = run_nf_zero_alloc(tcp80.view_of(), mut st)
+    assert v1 == 1
+    assert st.total_pkts == 1
+    assert st.tcp_pkts == 1
+    assert st.dns_pkts == 0
+    assert st.dropped_pkts == 0
+    assert st.total_bytes == 40
+
+    // Valid UDP/53 (DNS)
+    let udp53 = make_ipv4_pkt(0x45, 17, 49152, 53, 64)
+    let v2 = run_nf_zero_alloc(udp53.view_of(), mut st)
+    assert v2 == 1
+    assert st.total_pkts == 2
+    assert st.udp_pkts == 1
+    assert st.dns_pkts == 1
+    assert st.dropped_pkts == 0
+    assert st.total_bytes == 104
+
+    // Valid ICMP
+    let icmp = make_ipv4_pkt(0x45, 1, 0, 0, 28)
+    let v3 = run_nf_zero_alloc(icmp.view_of(), mut st)
+    assert v3 == 1
+    assert st.total_pkts == 3
+    assert st.icmp_pkts == 1
+    assert st.total_bytes == 132
+
+    // Blocked TCP destination port 4444 -> NF_DROP (0)
+    let blocked_tcp = make_ipv4_pkt(0x45, 6, 12345, 4444, 40)
+    let v4 = run_nf_zero_alloc(blocked_tcp.view_of(), mut st)
+    assert v4 == 0
+    assert st.total_pkts == 4
+    assert st.tcp_pkts == 2
+    assert st.dropped_pkts == 1
+
+    // Blocked UDP destination port 4444 -> NF_DROP (0)
+    let blocked_udp = make_ipv4_pkt(0x45, 17, 12345, 4444, 32)
+    let v5 = run_nf_zero_alloc(blocked_udp.view_of(), mut st)
+    assert v5 == 0
+    assert st.total_pkts == 5
+    assert st.udp_pkts == 2
+    assert st.dropped_pkts == 2
+    assert st.malformed_pkts == 0
+}
+
+test "nf malformed and truncated packets never panic" {
+    let st = zero_stats(80)
+
+    // 0-byte packet
+    let empty: Vec<u8> = []
+    assert run_nf_zero_alloc(empty.view_of(), mut st) == 1
+    assert st.malformed_pkts == 1
+
+    // Truncated 3-byte packet
+    let trunc3: Vec<u8> = [0x45, 0x00, 0x03]
+    assert run_nf_zero_alloc(trunc3.view_of(), mut st) == 1
+    assert st.malformed_pkts == 2
+
+    // Bad IHL = 2 (8 bytes < 20)
+    let bad_ihl = make_ipv4_pkt(0x42, 6, 1000, 80, 24)
+    assert run_nf_zero_alloc(bad_ihl.view_of(), mut st) == 1
+    assert st.malformed_pkts == 3
+
+    // IHL = 15 (60 bytes) > packet len (24 bytes)
+    let big_ihl = make_ipv4_pkt(0x4f, 6, 1000, 80, 24)
+    assert run_nf_zero_alloc(big_ihl.view_of(), mut st) == 1
+    assert st.malformed_pkts == 4
+
+    // Wrong IP version (IPv6 = 6)
+    let ipv6 = make_ipv4_pkt(0x65, 6, 1000, 80, 40)
+    assert run_nf_zero_alloc(ipv6.view_of(), mut st) == 1
+    assert st.malformed_pkts == 5
+
+    // Valid IPv4 header (20 bytes) with TCP proto but truncated L4 (only 22 bytes, no dport)
+    let trunc_l4 = make_ipv4_pkt(0x45, 6, 0, 0, 22)
+    assert run_nf_zero_alloc(trunc_l4.view_of(), mut st) == 1
+    assert st.tcp_pkts == 1
+    assert st.dropped_pkts == 0
+    assert st.malformed_pkts == 5
+    assert st.total_pkts == 6
+}

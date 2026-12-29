@@ -1,0 +1,6 @@
+Package {
+    name: "latency_probe"
+    ffi: Ffi {
+        symbols: ["blood_ext_latency_*"]
+    }
+}

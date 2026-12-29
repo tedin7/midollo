@@ -1,0 +1,12 @@
+.blood/
+ir_out/
+*.o
+*.ll
+*.cert.json
+*.a
+diff_test
+fuzz_test
+bench_test
+plugin_test
+eval_bench
+.DS_Store

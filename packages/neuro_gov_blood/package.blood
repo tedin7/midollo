@@ -1,0 +1,6 @@
+Package {
+    name: "neuro_gov_blood"
+    ffi: Ffi {
+        symbols: ["blood_neuro_*"]
+    }
+}

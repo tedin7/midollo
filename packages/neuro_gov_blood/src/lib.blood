@@ -1,0 +1,659 @@
+// Freestanding Blood "NeuroGovernor" — Unified Predictive In-Kernel Co-Scheduler
+// Target: Linux 4.19.325 AArch64 (`vmlinux`), Helio G85 big.LITTLE & generic AArch64.
+//
+// Design guarantees:
+// - Explicit 4-state tagged enum `NeuroMode` (zero coupled booleans / implicit state machines).
+// - Fuses 5 real-time signals into ONE deterministic target frequency strictly in `[min_freq, max_freq]`:
+//   1. Screen state (`screen_off`) -> `ScreenOffEco` (caps <= 65% max_freq, gentle scaling)
+//   2. Touch input timestamp (`now_ms - last_touch_ms <= 140 ms`) -> `TouchAnticipate`
+//      (pre-boosts >= 78% Big / >= 82% Little BEFORE UI/RenderThread wakes)
+//   3. Adaptive EWMA CPU utilization + ZRAM memory-pressure (`zram_pressure_pct`) -> `FrameLock`
+//   4. SoC temperature + integer derivative `dT/dt` -> `ThermalGlide` (smooth PD glide)
+// - Freestanding kernel ABI: ZERO heap allocations, ZERO TLS (`tpidr_el0`), ZERO `x18` touches,
+//   ZERO FP/NEON instructions, ZERO libc/std.sys dependencies.
+
+/// Operating mode numeric discriminants for the C-ABI `NeuroGovState.mode` field.
+pub const MODE_SCREEN_OFF_ECO: u32 = 0
+pub const MODE_TOUCH_ANTICIPATE: u32 = 1
+pub const MODE_FRAME_LOCK: u32 = 2
+pub const MODE_THERMAL_GLIDE: u32 = 3
+
+/// Anticipatory touch pre-boost duration window in milliseconds.
+pub const TOUCH_WINDOW_MS: u64 = 140
+
+/// Screen-off maximum frequency cap as a percentage of `max_freq`.
+pub const ECO_CAP_PCT: u64 = 65
+
+/// Anticipatory touch pre-boost frequency floors (% of `max_freq`).
+pub const TOUCH_FLOOR_BIG_PCT: u64 = 78
+pub const TOUCH_FLOOR_LITTLE_PCT: u64 = 82
+pub const LITTLE_CAP_THRESHOLD: u64 = 900
+pub const LITTLE_FREQ_THRESHOLD_KHZ: u32 = 1_850_000
+
+/// Thermal glide entry/exit thresholds (milli-Celsius and mC/s).
+pub const THERMAL_ENTER_MC: i32 = 58_000
+pub const THERMAL_FAST_RISE_BASE_MC: i32 = 52_000
+pub const THERMAL_FAST_RISE_VEL_MC_S: i32 = 1_500
+pub const THERMAL_EXIT_MC: i32 = 55_000
+pub const THERMAL_EXIT_VEL_MC_S: i32 = 500
+pub const THERMAL_CLIFF_MC: i32 = 82_000
+pub const THERMAL_EMERGENCY_MC: i32 = 88_000
+pub const THERMAL_FLOOR_PCT: u64 = 45
+
+/// Sensor sanitization & derivative window bounds.
+pub const TEMP_DEFAULT_MC: i32 = 35_000
+pub const TEMP_CLAMP_MIN_MC: i32 = -40_000
+pub const TEMP_CLAMP_MAX_MC: i32 = 150_000
+pub const VEL_CLAMP_MIN_MC_S: i32 = -50_000
+pub const VEL_CLAMP_MAX_MC_S: i32 = 50_000
+pub const TEMP_MAX_DT_MS: u64 = 10_000
+pub const TEMP_UNINIT_TS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// ZRAM memory pressure boost threshold (%).
+pub const ZRAM_PRESSURE_START_PCT: u32 = 40
+pub const ZRAM_PRESSURE_MAX_PCT: u32 = 100
+
+/// Explicit 4-state governor mode.
+@derive(Copy, Eq)
+pub enum NeuroMode {
+    ScreenOffEco
+    TouchAnticipate
+    FrameLock
+    ThermalGlide
+}
+
+/// Flat C-ABI per-policy state (exact 80 bytes, 8-byte aligned, zero padding holes).
+@repr(C) @derive(Copy)
+pub struct NeuroGovState {
+    pub mode: u32
+    pub prev_freq: u32
+    pub last_temp_mc: i32
+    pub temp_vel_mc: i32
+    pub ewma_util: u64
+    pub last_touch_ms: u64
+    pub last_temp_ms: u64
+    pub ticks: u64
+    pub touch_boosts: u64
+    pub eco_ticks: u64
+    pub thermal_glides: u64
+    pub frame_locks: u64
+}
+
+@inline(always)
+pub fn mode_to_u32(m: NeuroMode) -> u32 {
+    match m {
+        .ScreenOffEco => MODE_SCREEN_OFF_ECO
+        .TouchAnticipate => MODE_TOUCH_ANTICIPATE
+        .FrameLock => MODE_FRAME_LOCK
+        .ThermalGlide => MODE_THERMAL_GLIDE
+    }
+}
+
+@inline(always)
+pub fn u32_to_mode(v: u32) -> NeuroMode {
+    match v {
+        0 => .ScreenOffEco
+        1 => .TouchAnticipate
+        3 => .ThermalGlide
+        _ => .FrameLock
+    }
+}
+
+@inline(always)
+priv fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+@inline(always)
+priv fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+@inline(always)
+priv fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pct_of_u32(val: u32, pct: u64) -> u32 {
+    ((val.to_u64() * pct) / 100).to_u32()
+}
+
+/// Overflow-safe integer scaling: `(num * freq) / den` clamped to `freq`,
+/// exact for all realistic kernel inputs and free of 128-bit compiler-rt calls.
+@overflow(wrap)
+priv fn scale_freq_u64(num: u64, freq: u32, den: u64) -> u32 {
+    if den == 0 || freq == 0 || num == 0 {
+        return 0
+    }
+    if num >= den {
+        return freq
+    }
+    let f64: u64 = freq.to_u64()
+    if num <= 0xFFFF_FFFF {
+        return ((num * f64) / den).to_u32()
+    }
+    let n: u64 = num
+    let d: u64 = den
+    while n > 0xFFFF_FFFF {
+        n = n >> 1
+        d = d >> 1
+    }
+    if d == 0 {
+        return freq
+    }
+    ((n * f64) / d).to_u32()
+}
+
+/// Apply 1.125x gentle eco headroom without overflow.
+@overflow(wrap)
+priv fn map_util_1125(u: u64, max_cap: u64, hi: u32) -> u32 {
+    let eighth: u64 = u >> 3
+    if u >= max_cap - eighth {
+        return hi
+    }
+    scale_freq_u64(u + eighth, hi, max_cap)
+}
+
+/// Apply 1.25x standard headroom without overflow.
+@overflow(wrap)
+priv fn map_util_125(u: u64, max_cap: u64, hi: u32) -> u32 {
+    let quarter: u64 = u >> 2
+    if u >= max_cap - quarter {
+        return hi
+    }
+    scale_freq_u64(u + quarter, hi, max_cap)
+}
+
+/// Apply 1.375x touch-anticipation headroom without overflow.
+@overflow(wrap)
+priv fn map_util_1375(u: u64, max_cap: u64, hi: u32) -> u32 {
+    let boost: u64 = (u >> 2) + (u >> 3)
+    if u >= max_cap - boost {
+        return hi
+    }
+    scale_freq_u64(u + boost, hi, max_cap)
+}
+
+/// Apply 1.50x high-load headroom without overflow.
+@overflow(wrap)
+priv fn map_util_150(u: u64, max_cap: u64, hi: u32) -> u32 {
+    let half: u64 = u >> 1
+    if u >= max_cap - half {
+        return hi
+    }
+    scale_freq_u64(u + half, hi, max_cap)
+}
+
+/// Compute ZRAM memory-pressure frequency bonus (0% at <=40%, up to +20% of `hi` at 100%).
+@overflow(wrap)
+priv fn zram_pressure_bonus(hi: u32, zram_pressure_pct: u32) -> u32 {
+    if hi == 0 || zram_pressure_pct <= ZRAM_PRESSURE_START_PCT {
+        return 0
+    }
+    let clamped: u32 = if zram_pressure_pct > ZRAM_PRESSURE_MAX_PCT {
+        ZRAM_PRESSURE_MAX_PCT
+    } else {
+        zram_pressure_pct
+    }
+    let excess: u64 = (clamped - ZRAM_PRESSURE_START_PCT).to_u64()
+    ((hi.to_u64() * excess) / 300).to_u32()
+}
+
+/// Saturating `u32` addition capped at `hi`.
+@inline(always)
+@overflow(wrap)
+priv fn add_cap_u32(a: u32, b: u32, hi: u32) -> u32 {
+    let sum: u64 = a.to_u64() + b.to_u64()
+    let hi64: u64 = hi.to_u64()
+    if sum >= hi64 { hi } else { sum.to_u32() }
+}
+
+/// Smooth Proportional + Derivative (`PD`) thermal ceiling in `[lo, hi]`.
+/// Uses predicted temperature `T_pred = T + K_d * (dT/dt)` (2s heating lead, 1s cooling damping)
+/// to glide smoothly just below the 82 C thermal cliff instead of ping-pong throttling.
+@overflow(wrap)
+priv fn compute_thermal_pd_cap(temp_mc: i32, temp_vel: i32, lo: u32, hi: u32) -> u32 {
+    if hi == 0 {
+        return 0
+    }
+    let lead_mc: i64 = if temp_vel >= 0 {
+        temp_vel.to_i64() * 2
+    } else {
+        temp_vel.to_i64()
+    }
+    let t_pred: i64 = temp_mc.to_i64() + lead_mc
+    let base_mc: i64 = THERMAL_FAST_RISE_BASE_MC.to_i64()
+    let cliff_mc: i64 = THERMAL_CLIFF_MC.to_i64()
+    let span_mc: i64 = cliff_mc - base_mc // 30_000 > 0
+
+    let excess_mc: i64 = if t_pred <= base_mc {
+        0
+    } else if t_pred >= cliff_mc {
+        span_mc
+    } else {
+        t_pred - base_mc
+    }
+
+    let max_reduce_pct: u64 = if temp_mc >= THERMAL_EMERGENCY_MC {
+        100
+    } else {
+        100 - THERMAL_FLOOR_PCT
+    }
+    let reduce_bps: u64 = (excess_mc.to_u64() * max_reduce_pct * 100) / span_mc.to_u64()
+    let keep_bps: u64 = if reduce_bps >= 10_000 { 0 } else { 10_000 - reduce_bps }
+    let raw_cap: u32 = ((hi.to_u64() * keep_bps) / 10_000).to_u32()
+    clamp_u32(raw_cap, lo, hi)
+}
+
+/// Smoothly rate-limit a frequency transition from `ref_f` toward `target`.
+/// `shift` sets max step fraction `ref_f >> shift` (min step 1 kHz so convergence never stalls).
+@overflow(wrap)
+priv fn slew_toward(ref_f: u32, target: u32, shift: u32) -> u32 {
+    if target == ref_f || ref_f == 0 {
+        return target
+    }
+    let step_raw: u32 = ref_f >> shift
+    let step: u32 = if step_raw > 0 { step_raw } else { 1 }
+    if target < ref_f {
+        let diff: u32 = ref_f - target
+        if diff > step { ref_f - step } else { target }
+    } else {
+        let diff: u32 = target - ref_f
+        if diff > step { ref_f + step } else { target }
+    }
+}
+
+/// Pure Blood initializer shared by `@export("blood_neuro_init")` and tests.
+pub fn neuro_init_core(mut st: NeuroGovState) {
+    st.mode = MODE_FRAME_LOCK
+    st.prev_freq = 0
+    st.last_temp_mc = TEMP_DEFAULT_MC
+    st.temp_vel_mc = 0
+    st.ewma_util = 0
+    st.last_touch_ms = 0
+    st.last_temp_ms = TEMP_UNINIT_TS
+    st.ticks = 0
+    st.touch_boosts = 0
+    st.eco_ticks = 0
+    st.thermal_glides = 0
+    st.frame_locks = 0
+}
+
+/// Pure Blood touch event handler shared by `@export("blood_neuro_on_touch")` and tests.
+@overflow(wrap)
+pub fn neuro_on_touch_core(mut st: NeuroGovState, now_ms: u64) {
+    st.last_touch_ms = now_ms
+    if st.touch_boosts < std.u64.MAX {
+        st.touch_boosts = st.touch_boosts + 1
+    }
+    st.mode = MODE_TOUCH_ANTICIPATE
+}
+
+/// Pure Blood temperature + integer `dT/dt` (mC/s) updater shared by
+/// `@export("blood_neuro_update_temp")` and tests.
+@overflow(wrap)
+pub fn neuro_update_temp_core(mut st: NeuroGovState, temp_mc: i32, now_ms: u64) {
+    let t_now: i32 = clamp_i32(temp_mc, TEMP_CLAMP_MIN_MC, TEMP_CLAMP_MAX_MC)
+    let is_uninit: bool = st.last_temp_ms == TEMP_UNINIT_TS
+        || (st.last_temp_ms == 0 && st.last_temp_mc == 0 && st.temp_vel_mc == 0 && st.ticks == 0)
+
+    if is_uninit {
+        st.last_temp_mc = t_now
+        st.last_temp_ms = now_ms
+        st.temp_vel_mc = 0
+        return
+    }
+
+    let dt_ms: u64 = now_ms - st.last_temp_ms
+    if dt_ms == 0 {
+        // Duplicate timestamp: update reading, preserve prior velocity (zero div-by-zero).
+        st.last_temp_mc = t_now
+        return
+    }
+    if dt_ms > TEMP_MAX_DT_MS {
+        // Stale gap or backward clock jump: reset velocity cleanly.
+        st.last_temp_mc = t_now
+        st.last_temp_ms = now_ms
+        st.temp_vel_mc = 0
+        return
+    }
+
+    let prev_t: i32 = clamp_i32(st.last_temp_mc, TEMP_CLAMP_MIN_MC, TEMP_CLAMP_MAX_MC)
+    let prev_vel: i64 = clamp_i32(st.temp_vel_mc, VEL_CLAMP_MIN_MC_S, VEL_CLAMP_MAX_MC_S).to_i64()
+    let dt_mc: i64 = t_now.to_i64() - prev_t.to_i64()
+    // `dt_mc` is in [-190_000, +190_000], `dt_ms` is in [1, 10_000]: exact & overflow-free.
+    let raw_vel_unclamped: i64 = (dt_mc * 1000) / dt_ms.to_i64()
+    let raw_vel: i64 = clamp_i64(
+        raw_vel_unclamped,
+        VEL_CLAMP_MIN_MC_S.to_i64(),
+        VEL_CLAMP_MAX_MC_S.to_i64(),
+    )
+    let smooth_vel: i64 = if prev_vel == 0 {
+        raw_vel
+    } else {
+        (raw_vel * 3 + prev_vel) / 4
+    }
+    let clamped_vel: i64 = clamp_i64(
+        smooth_vel,
+        VEL_CLAMP_MIN_MC_S.to_i64(),
+        VEL_CLAMP_MAX_MC_S.to_i64(),
+    )
+
+    st.last_temp_mc = t_now
+    st.last_temp_ms = now_ms
+    st.temp_vel_mc = clamped_vel.to_i32()
+}
+
+/// Pure Blood unified predictive co-scheduler core fusing all 5 signals into ONE
+/// deterministic target frequency strictly clamped to `[min_freq, max_freq]`
+/// (respecting `max_freq` as hard ceiling if `min_freq > max_freq`).
+@overflow(wrap)
+pub fn neuro_next_freq_core(
+    mut st: NeuroGovState,
+    util: u64,
+    max_cap: u64,
+    max_freq: u32,
+    min_freq: u32,
+    cur_freq: u32,
+    screen_off: u32,
+    now_ms: u64,
+    zram_pressure_pct: u32,
+) -> u32 {
+    let is_cold: bool = st.ticks == 0 && st.ewma_util == 0 && st.prev_freq == 0
+    st.ticks = st.ticks + 1
+
+    // Respect `max_freq` as hard ceiling even if caller passes `min_freq > max_freq`.
+    let hi: u32 = max_freq
+    let lo: u32 = if min_freq <= max_freq { min_freq } else { max_freq }
+
+    // 1. Evaluate explicit 4-state `NeuroMode` transitions.
+    let prev_mode: NeuroMode = u32_to_mode(st.mode)
+    let temp_mc: i32 = clamp_i32(st.last_temp_mc, TEMP_CLAMP_MIN_MC, TEMP_CLAMP_MAX_MC)
+    let temp_vel: i32 = clamp_i32(st.temp_vel_mc, VEL_CLAMP_MIN_MC_S, VEL_CLAMP_MAX_MC_S)
+
+    let thermal_trigger: bool = temp_mc >= THERMAL_ENTER_MC
+        || (temp_mc >= THERMAL_FAST_RISE_BASE_MC && temp_vel > THERMAL_FAST_RISE_VEL_MC_S)
+    let thermal_hold: bool = prev_mode == .ThermalGlide
+        && !(temp_mc <= THERMAL_EXIT_MC && temp_vel <= THERMAL_EXIT_VEL_MC_S)
+    let thermal_active: bool = thermal_trigger || thermal_hold
+
+    let dt_touch: u64 = now_ms - st.last_touch_ms
+    let touch_active: bool = st.touch_boosts > 0 && dt_touch <= TOUCH_WINDOW_MS
+
+    let next_mode: NeuroMode = if screen_off != 0 {
+        .ScreenOffEco
+    } else if thermal_active {
+        .ThermalGlide
+    } else if touch_active {
+        .TouchAnticipate
+    } else {
+        .FrameLock
+    }
+    st.mode = mode_to_u32(next_mode)
+
+    match next_mode {
+        .ScreenOffEco => { st.eco_ticks = st.eco_ticks + 1 }
+        .ThermalGlide => { st.thermal_glides = st.thermal_glides + 1 }
+        .FrameLock => { st.frame_locks = st.frame_locks + 1 }
+        .TouchAnticipate => {}
+    }
+
+    if hi == 0 {
+        st.prev_freq = 0
+        return 0
+    }
+
+    // 2. Update mode-aware EWMA utilization (zero division if `max_cap == 0`).
+    let u_in: u64 = if max_cap > 0 {
+        if util > max_cap { max_cap } else { util }
+    } else {
+        0
+    }
+    let ewma: u64 = if max_cap == 0 {
+        0
+    } else {
+        let prev_ewma: u64 = if st.ewma_util > max_cap { max_cap } else { st.ewma_util }
+        if is_cold {
+            u_in
+        } else {
+            match next_mode {
+                .ScreenOffEco => {
+                    // Gentle symmetric 1/4 smoothing: filters brief background wakeups.
+                    if u_in >= prev_ewma {
+                        let diff: u64 = u_in - prev_ewma
+                        let step: u64 = diff >> 2
+                        let inc: u64 = if step > 0 { step } else if diff > 0 { 1 } else { 0 }
+                        prev_ewma + inc
+                    } else {
+                        let diff: u64 = prev_ewma - u_in
+                        let step: u64 = diff >> 2
+                        let dec: u64 = if step > 0 { step } else { 1 }
+                        prev_ewma - dec
+                    }
+                }
+                .TouchAnticipate => {
+                    // Instant upward snap + slow 1/16 decay across touch window.
+                    if u_in >= prev_ewma {
+                        u_in
+                    } else {
+                        let diff: u64 = prev_ewma - u_in
+                        let step: u64 = diff >> 4
+                        let dec: u64 = if step > 0 { step } else { 1 }
+                        prev_ewma - dec
+                    }
+                }
+                .FrameLock => {
+                    // Asymmetric fast-up (snap on >=25% burst, else 3/4), smooth 1/8 decay.
+                    if u_in >= prev_ewma {
+                        let diff: u64 = u_in - prev_ewma
+                        let spike_thresh: u64 = max_cap >> 2
+                        if diff > 0 && diff >= spike_thresh {
+                            u_in
+                        } else {
+                            prev_ewma + diff - (diff >> 2)
+                        }
+                    } else {
+                        let diff: u64 = prev_ewma - u_in
+                        let step: u64 = diff >> 3
+                        let dec: u64 = if step > 0 { step } else { 1 }
+                        prev_ewma - dec
+                    }
+                }
+                .ThermalGlide => {
+                    // Balanced 1/2 attack, 1/4 decay to avoid chasing thermal spikes.
+                    if u_in >= prev_ewma {
+                        let diff: u64 = u_in - prev_ewma
+                        let step: u64 = diff >> 1
+                        let inc: u64 = if step > 0 { step } else if diff > 0 { 1 } else { 0 }
+                        prev_ewma + inc
+                    } else {
+                        let diff: u64 = prev_ewma - u_in
+                        let step: u64 = diff >> 2
+                        let dec: u64 = if step > 0 { step } else { 1 }
+                        prev_ewma - dec
+                    }
+                }
+            }
+        }
+    }
+    st.ewma_util = ewma
+
+    // Reference frequency for smooth hysteresis / slew limiting.
+    let ref_freq: u32 = if st.prev_freq > 0 {
+        clamp_u32(st.prev_freq, lo, hi)
+    } else if cur_freq > 0 {
+        clamp_u32(cur_freq, lo, hi)
+    } else {
+        0
+    }
+
+    // 3. Fuse signals according to active `NeuroMode`.
+    let out_freq: u32 = match next_mode {
+        .ScreenOffEco => {
+            let base: u32 = if max_cap == 0 {
+                if cur_freq > 0 { clamp_u32(cur_freq, lo, hi) } else if util == 0 { lo } else { hi }
+            } else {
+                map_util_1125(ewma, max_cap, hi)
+            }
+            let eco_raw: u32 = pct_of_u32(hi, ECO_CAP_PCT)
+            let eco_cap: u32 = if eco_raw < lo { lo } else { eco_raw }
+            let eff_cap: u32 = if thermal_active {
+                let t_cap: u32 = compute_thermal_pd_cap(temp_mc, temp_vel, lo, hi)
+                if t_cap < eco_cap { t_cap } else { eco_cap }
+            } else {
+                eco_cap
+            }
+            clamp_u32(base, lo, eff_cap)
+        }
+        .TouchAnticipate => {
+            let is_little: bool = (max_cap > 0 && max_cap < LITTLE_CAP_THRESHOLD)
+                || hi <= LITTLE_FREQ_THRESHOLD_KHZ
+            let floor_pct: u64 = if is_little { TOUCH_FLOOR_LITTLE_PCT } else { TOUCH_FLOOR_BIG_PCT }
+            let touch_floor: u32 = pct_of_u32(hi, floor_pct)
+
+            let base: u32 = if max_cap == 0 {
+                if cur_freq > 0 { clamp_u32(cur_freq, lo, hi) } else if util == 0 { touch_floor } else { hi }
+            } else {
+                let peak_u: u64 = if u_in > ewma { u_in } else { ewma }
+                map_util_1375(peak_u, max_cap, hi)
+            }
+            let bonus: u32 = zram_pressure_bonus(hi, zram_pressure_pct)
+            let boosted: u32 = add_cap_u32(base, bonus, hi)
+            let target: u32 = if boosted < touch_floor { touch_floor } else { boosted }
+            clamp_u32(target, lo, hi)
+        }
+        .FrameLock => {
+            let base: u32 = if max_cap == 0 {
+                if cur_freq > 0 { clamp_u32(cur_freq, lo, hi) } else if util == 0 { lo } else { hi }
+            } else {
+                let thresh60: u64 = (max_cap / 5) * 3
+                if u_in > thresh60 {
+                    let peak_u: u64 = if u_in > ewma { u_in } else { ewma }
+                    map_util_150(peak_u, max_cap, hi)
+                } else {
+                    map_util_125(ewma, max_cap, hi)
+                }
+            }
+            let bonus: u32 = zram_pressure_bonus(hi, zram_pressure_pct)
+            let target_raw: u32 = clamp_u32(add_cap_u32(base, bonus, hi), lo, hi)
+            // Smooth downward hysteresis (at most 12.5% drop per tick) prevents mid-frame stutter.
+            let smooth: u32 = if ref_freq > 0 && target_raw < ref_freq {
+                slew_toward(ref_freq, target_raw, 3)
+            } else {
+                target_raw
+            }
+            clamp_u32(smooth, lo, hi)
+        }
+        .ThermalGlide => {
+            let thermal_cap: u32 = compute_thermal_pd_cap(temp_mc, temp_vel, lo, hi)
+            let demand: u32 = if max_cap == 0 {
+                if cur_freq > 0 { clamp_u32(cur_freq, lo, thermal_cap) } else if util == 0 { lo } else { thermal_cap }
+            } else {
+                map_util_125(ewma, max_cap, hi)
+            }
+            let desired: u32 = if demand > thermal_cap { thermal_cap } else { demand }
+            let clamped_desired: u32 = clamp_u32(desired, lo, hi)
+            // Smooth PD glide slew: max 6.25%/tick normally, 25%/tick in emergency >=85 C.
+            let glide: u32 = if st.prev_freq > 0 {
+                let shift: u32 = if temp_mc >= 85_000 && clamped_desired < ref_freq { 2 } else { 4 }
+                slew_toward(ref_freq, clamped_desired, shift)
+            } else {
+                clamped_desired
+            }
+            clamp_u32(glide, lo, hi)
+        }
+    }
+
+    st.prev_freq = out_freq
+    out_freq
+}
+
+/// C-ABI export: initialize `NeuroGovState`.
+@export("blood_neuro_init")
+pub fn blood_neuro_init(mut st: NeuroGovState) {
+    neuro_init_core(mut st)
+}
+
+/// C-ABI export: record touch input and immediately enter `TouchAnticipate`.
+@export("blood_neuro_on_touch")
+pub fn blood_neuro_on_touch(mut st: NeuroGovState, now_ms: u64) {
+    neuro_on_touch_core(mut st, now_ms)
+}
+
+/// C-ABI export: update SoC temperature (mC) and compute overflow-safe `dT/dt` (mC/s).
+@export("blood_neuro_update_temp")
+pub fn blood_neuro_update_temp(mut st: NeuroGovState, temp_mc: i32, now_ms: u64) {
+    neuro_update_temp_core(mut st, temp_mc, now_ms)
+}
+
+/// C-ABI export: fuse screen state, touch anticipation, EWMA util, thermal PD glide,
+/// and ZRAM memory pressure into one deterministic target frequency in `[min_freq, max_freq]`.
+@export("blood_neuro_next_freq")
+pub fn blood_neuro_next_freq(
+    mut st: NeuroGovState,
+    util: u64,
+    max_cap: u64,
+    max_freq: u32,
+    min_freq: u32,
+    cur_freq: u32,
+    screen_off: u32,
+    now_ms: u64,
+    zram_pressure_pct: u32,
+) -> u32 {
+    neuro_next_freq_core(
+        mut st,
+        util,
+        max_cap,
+        max_freq,
+        min_freq,
+        cur_freq,
+        screen_off,
+        now_ms,
+        zram_pressure_pct,
+    )
+}
+
+/// Keep all 4 `@export` symbols live during `--release --emit ir` tree-shaking.
+pub fn main() -> u8 {
+    let st = NeuroGovState {
+        mode: 0
+        prev_freq: 0
+        last_temp_mc: 0
+        temp_vel_mc: 0
+        ewma_util: 0
+        last_touch_ms: 0
+        last_temp_ms: 0
+        ticks: 0
+        touch_boosts: 0
+        eco_ticks: 0
+        thermal_glides: 0
+        frame_locks: 0
+    }
+    blood_neuro_init(mut st)
+    blood_neuro_on_touch(mut st, 1000)
+    blood_neuro_update_temp(mut st, 45_000, 1000)
+    blood_neuro_update_temp(mut st, 46_000, 1500)
+    let f0: u32 = blood_neuro_next_freq(mut st, 100, 1024, 2_450_000, 850_000, 1_000_000, 0, 1050, 20)
+    let f1: u32 = blood_neuro_next_freq(mut st, 700, 1024, 2_450_000, 850_000, f0, 0, 1500, 75)
+    ((f0 ^ f1) & 255).to_u8()
+}

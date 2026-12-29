@@ -1,0 +1,6 @@
+Package {
+    name: "crypto_ext_blood"
+    ffi: Ffi {
+        symbols: ["blood_xxh64", "blood_chacha20_*", "blood_blake2s_*"]
+    }
+}

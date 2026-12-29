@@ -1,0 +1,6 @@
+Package {
+    name: "schedutil_blood"
+    ffi: Ffi {
+        symbols: ["blood_sugov_*"]
+    }
+}
