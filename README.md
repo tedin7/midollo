@@ -17,6 +17,15 @@
 
 **Freestanding Blood subsystems linked and running natively inside Linux `vmlinux` (AArch64).**
 
+<p align="center">
+  <a href="https://tedin7.github.io/midollo/">
+    <picture>
+      <source srcset="site/demo.webp" type="image/webp">
+      <img src="site/headline.png" width="800" alt="midollo live demo preview">
+    </picture>
+  </a>
+</p>
+
 *Midollo* (Italian for *bone marrow* — where blood is produced inside the core) is a collection of **11 freestanding Blood packages (13+ kernel subsystems)** plus a compile-time kernel verification SDK (`kblood-compile`) that compiles pure Blood into self-contained AArch64 ELF objects (`69.1 KB .text`, `0 B .data`, `0 B .bss`) linked directly into a real smartphone Linux 4.19.325 kernel (`vmlinux`), running daily-driver Android 16 (LineageOS 24.0) on a MediaTek Helio G85 (Cortex-A75/A55).
 
 > **Independent project notice:** This is an independent project, not part of Blood (`anomalyco/blood`). Built and documented with an AI coding assistant.
