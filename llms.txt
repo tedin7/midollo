@@ -1,0 +1,29 @@
+# midollo
+
+> Freestanding Blood subsystems running natively inside Linux vmlinux (AArch64) plus the kblood-compile verifier SDK.
+
+- Homepage: https://tedin7.github.io/midollo/
+- Repository: https://github.com/tedin7/midollo
+- Latest tag: v0.1.0
+- License: MIT (`packages/`, `sdk/`) and GPL-2.0-only (`linux-glue/`).
+
+## Install
+
+```sh
+git clone https://github.com/tedin7/midollo.git && cd midollo && ./sdk/test-all.sh
+```
+
+## Verify
+
+```sh
+./sdk/test-all.sh
+```
+
+## Key Docs
+
+- [README](https://github.com/tedin7/midollo/blob/main/README.md)
+- [Agent Skill](https://github.com/tedin7/midollo/blob/main/skills/midollo/SKILL.md)
+- [Contributing](https://github.com/tedin7/midollo/blob/main/CONTRIBUTING.md)
+- [Join](https://github.com/tedin7/midollo/blob/main/JOIN.md)
+- [Roadmap](https://github.com/tedin7/midollo/blob/main/docs/ROADMAP.md)
+- [Security](https://github.com/tedin7/midollo/blob/main/SECURITY.md)

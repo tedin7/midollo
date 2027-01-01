@@ -1,3 +1,18 @@
+<p align="center">
+  <a href="https://tedin7.github.io/midollo/">
+    <img src="site/headline.png" alt="midollo" width="838">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://tedin7.github.io/midollo/"><strong>Website</strong></a> ·
+  <a href="#install">Install</a> ·
+  <a href="skills/midollo/SKILL.md">Agent Skill</a> ·
+  <a href="JOIN.md">Join</a> ·
+  <a href="docs/ROADMAP.md">Roadmap</a> ·
+  <a href="llms.txt">llms.txt</a>
+</p>
+
 # Midollo
 
 **Freestanding Blood subsystems linked and running natively inside Linux `vmlinux` (AArch64).**
@@ -119,3 +134,19 @@ cat latency_probe.o.cert.json
 
 - Blood packages (`packages/`) and SDK (`sdk/`): **MIT** ([LICENSE](LICENSE))
 - Linux kernel C glue (`linux-glue/`): **GPL-2.0-only** (matching Linux kernel SPDX headers)
+
+---
+
+## Agent Skill
+
+Give your coding agent exact knowledge of `midollo`:
+
+```sh
+npx skills add tedin7/midollo
+```
+
+## Help build it
+
+Pick an open issue at [https://github.com/tedin7/midollo/issues](https://github.com/tedin7/midollo/issues) or read [JOIN.md](JOIN.md), then send your agent:
+
+> Clone `https://github.com/tedin7/midollo`, install the skill (`npx skills add tedin7/midollo`), read `AGENTS.md`, pick an open `good first issue`, implement the smallest tested fix (`./sdk/test-all.sh`), and open a PR summary.
