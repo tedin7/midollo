@@ -3,16 +3,14 @@
 //
 // Design:
 // - Pure fixed-point integer arithmetic (Q16 throttle fraction, zero FP/NEON).
-// - Zero heap allocations, zero libc/std.sys, zero TLS, zero tpidr_el0, zero x18.
+// - Zero heap allocations, zero libc/std.sys, zero TLS, zero tpidr_el0, zero x18,
+//   zero unsafe blocks (matches tcp_blood, schedutil_blood, neuro_gov_blood).
 // - Explicit 3-zone thermal state machine: Cool (< target - 4C), PidGlide, EmergencyClamp.
 // - Anti-windup clamped integral + thermal-velocity (derivative) spike predictor +
 //   smooth slew-rate limiting to eliminate MediaTek's cliff-drop throttling.
-// - Note on FFI attribute: uses `@export` with `Option<std.ffi.MutPtr<ThermalPidState>>`
-//   and zero top-level `const` items rather than `@c_fn(..., signal_safe: true)` because
-//   in Blood v0.0.26 `@c_fn(signal_safe: true)` forbids `provide { std.Unsafe }` needed to
-//   dereference `MutPtr`, while non-optional `MutPtr`/`mut struct` traps on NULL entry.
-//   This yields identical C ABI (`struct thermal_pid_state *`), zero TLS/tpidr_el0,
-//   zero `__blood_export_enter`, zero traps on NULL, and empty `nm -u`.
+// - Uses `@export` with `mut st: ThermalPidState` (exact C ABI `struct thermal_pid_state *`,
+//   zero TLS/tpidr_el0, zero `__blood_export_enter`, empty `nm -u`). Callers must pass a
+//   valid non-NULL state pointer, matching `linux-glue/blood_kernel_suite.c`.
 
 /// Flat C-ABI thermal PID state (64 bytes, 8-byte aligned).
 @repr(C) @derive(Copy)
@@ -110,26 +108,6 @@ pub fn thermal_pid_init_state(mut st: ThermalPidState) {
     st.throttled_steps = 0
     st.peak_temp_mc = 0
     st.headroom_mc = default_target_mc()
-}
-
-/// Stateless fallback used only if C passes a NULL state pointer.
-@overflow(wrap)
-priv fn stateless_fallback_khz(temp_mc: i32, min_khz: u32, max_khz: u32) -> u32 {
-    let hi = max_khz
-    let lo = if min_khz <= max_khz { min_khz } else { max_khz }
-    let t = clamp_i32(temp_mc, temp_floor_mc(), temp_ceil_mc())
-    let engage = default_target_mc() - engage_band_mc()
-    let max_t = default_max_temp_mc()
-    if t >= max_t {
-        return lo
-    }
-    if t <= engage {
-        return hi
-    }
-    let span_mc: i64 = (max_t - engage).to_i64()
-    let err_mc: i64 = (t - engage).to_i64()
-    let q = (err_mc * q16_one()) / span_mc
-    apply_throttle_q16(lo, hi, q)
 }
 
 /// Core pure-Blood PID + thermal-velocity step (zero traps, zero FP, zero heap).
@@ -324,64 +302,38 @@ pub fn thermal_pid_step_core(
 }
 
 /// C-ABI initializer: `void blood_thermal_pid_init(struct thermal_pid_state *st)`
-/// Null-safe with zero traps.
+/// Safe Blood (zero `std.Unsafe`). Caller must pass a valid non-NULL pointer.
 @export("blood_thermal_pid_init")
-pub fn blood_thermal_pid_init(st: Option<std.ffi.MutPtr<ThermalPidState>>) {
-    let .Some(ptr) = st else { return }
-    provide { std.Unsafe } {
-        let s = ThermalPidState {
-            integral_mc_ms: 0,
-            prev_temp_mc: 0,
-            last_cap_khz: 0,
-            target_mc: default_target_mc(),
-            max_temp_mc: default_max_temp_mc(),
-            kp_num: default_kp(),
-            ki_num: default_ki(),
-            kd_num: default_kd(),
-            steps: 0,
-            throttled_steps: 0,
-            peak_temp_mc: 0,
-            headroom_mc: default_target_mc(),
-        }
-        std.ffi.MutPtr.write(ptr, s)
-    }
+pub fn blood_thermal_pid_init(mut st: ThermalPidState) {
+    thermal_pid_init_state(mut st)
 }
 
 /// C-ABI closed-loop step:
 /// `uint32_t blood_thermal_pid_step(struct thermal_pid_state *st, int32_t temp_mc,
 ///                                  uint32_t dt_ms, uint32_t min_khz,
 ///                                  uint32_t max_khz, uint32_t cur_load_pct)`
-/// Null-safe and edge-case safe with zero traps.
+/// Safe Blood (zero `std.Unsafe`). Caller must pass a valid non-NULL pointer.
 @export("blood_thermal_pid_step")
 pub fn blood_thermal_pid_step(
-    st: Option<std.ffi.MutPtr<ThermalPidState>>,
+    mut st: ThermalPidState,
     temp_mc: i32,
     dt_ms: u32,
     min_khz: u32,
     max_khz: u32,
     cur_load_pct: u32,
 ) -> u32 {
-    let .Some(ptr) = st else {
-        return stateless_fallback_khz(temp_mc, min_khz, max_khz)
-    }
-    provide { std.Unsafe } {
-        let s = std.ffi.MutPtr.read(ptr)
-        let cap = thermal_pid_step_core(mut s, temp_mc, dt_ms, min_khz, max_khz, cur_load_pct)
-        std.ffi.MutPtr.write(ptr, s)
-        cap
-    }
+    thermal_pid_step_core(mut st, temp_mc, dt_ms, min_khz, max_khz, cur_load_pct)
 }
 
 /// Root entry point keeping both exported symbols live during `--release --emit ir`.
 pub fn main() -> u8 {
-    blood_thermal_pid_init(.None)
-    let f0 = blood_thermal_pid_step(.None, 61_800, 100, 850_000, 2_450_000, 80)
     let s = ThermalPidState {
         integral_mc_ms: 0, prev_temp_mc: 0, last_cap_khz: 0,
         target_mc: 0, max_temp_mc: 0, kp_num: 0, ki_num: 0, kd_num: 0,
         steps: 0, throttled_steps: 0, peak_temp_mc: 0, headroom_mc: 0,
     }
-    thermal_pid_init_state(mut s)
-    let f1 = thermal_pid_step_core(mut s, 74_000, 100, 850_000, 2_450_000, 95)
+    blood_thermal_pid_init(mut s)
+    let f0 = blood_thermal_pid_step(mut s, 61_800, 100, 850_000, 2_450_000, 80)
+    let f1 = blood_thermal_pid_step(mut s, 74_000, 100, 850_000, 2_450_000, 95)
     ((f0 ^ f1) & 255).to_u8()
 }

@@ -52,10 +52,11 @@ test "thermal pid glide emergency and edge cases" {
     assert f2 == 850_000
     assert st.peak_temp_mc == 85_000
 
-    // Edge cases: dt=0, min>max, extreme temps, NULL export
+    // Edge cases: dt=0, min>max, extreme temps, exported C-ABI entry points
     let f3 = run_pid_step_zero_alloc(mut st, 75_000, 0, 2_450_000, 850_000, 50)
     assert f3 == 850_000
-    blood_thermal_pid_init(.None)
-    assert blood_thermal_pid_step(.None, 61_800, 100, 500_000, 2_175_000, 80) == 2_175_000
-    assert blood_thermal_pid_step(.None, 85_000, 100, 500_000, 2_175_000, 80) == 500_000
+    let exp = make_zero_state()
+    blood_thermal_pid_init(mut exp)
+    assert blood_thermal_pid_step(mut exp, 61_800, 100, 500_000, 2_175_000, 80) == 2_175_000
+    assert blood_thermal_pid_step(mut exp, 85_000, 100, 500_000, 2_175_000, 80) == 500_000
 }
