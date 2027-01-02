@@ -1,5 +1,7 @@
 Package {
     name: "sentinel_dpi_blood"
+    version: "0.1.0"
+    toolchain: "0.0.30"
     ffi: Ffi {
         symbols: ["blood_sentinel_*"]
     }
